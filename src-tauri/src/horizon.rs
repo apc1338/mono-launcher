@@ -1462,7 +1462,10 @@ pub async fn download_client(
 }
 
 const OFFICIAL_HORIZON_REPO: &str = "horizon-rust/horizon";
-const FALLBACK_HORIZON_REPO: &str = "apc1338/mono-horizon-mirror";
+const FALLBACK_HORIZON_URL: &str =
+    "https://github.com/apc1338/mono-launcher/releases/download/v0.1.8/horizon-windows-x64.zip";
+const FALLBACK_HORIZON_TAG: &str = "horizon-26.3";
+const FALLBACK_HORIZON_ASSET: &str = "horizon-windows-x64.zip";
 
 #[derive(Debug, serde::Deserialize)]
 struct HorizonGhRelease {
@@ -1588,15 +1591,14 @@ async fn resolve_latest_horizon_release(
         Ok(rel) => Ok(rel),
         Err(official_err) => {
             println!(
-                "[horizon] Official repo unreachable ({official_err}), falling back to {FALLBACK_HORIZON_REPO}"
+                "[horizon] Official repo unreachable ({official_err}), falling back to {FALLBACK_HORIZON_URL}"
             );
-            fetch_repo_latest_release(client, FALLBACK_HORIZON_REPO)
-                .await
-                .map_err(|fallback_err| {
-                    format!(
-                        "Failed fetching Horizon release from both official ({official_err}) and mirror ({fallback_err})"
-                    )
-                })
+            Ok(ResolvedHorizonRelease {
+                repo: "apc1338/mono-launcher",
+                tag: FALLBACK_HORIZON_TAG.to_string(),
+                asset_name: FALLBACK_HORIZON_ASSET.to_string(),
+                download_url: FALLBACK_HORIZON_URL.to_string(),
+            })
         }
     }
 }
