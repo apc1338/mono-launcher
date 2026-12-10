@@ -180,12 +180,12 @@ fn scan_builds_in(parent: &Path, require_installed_marker: bool) -> Vec<(std::ti
 }
 
 /// Finds a Horizon game build inside Mono's own managed builds directory
-/// (`<data_root>/horizon/builds/`), preferring already-prepared, then builds with
-/// `horizon-prepare`, then newest.
+/// (`<data_root>/horizon/builds/`), preferring `nightly`, then already-prepared,
+/// then builds with `horizon-prepare`, then newest.
 /// Never scans external launcher folders on the computer.
 pub fn find_build() -> Option<LocalBuild> {
     let mut managed = scan_builds_in(&builds_dir(), false);
-    managed.sort_by_key(|(m, b)| (b.prepared, b.prepare.is_some(), *m));
+    managed.sort_by_key(|(m, b)| (b.tag == "nightly", b.prepared, b.prepare.is_some(), *m));
     managed.pop().map(|(_, b)| b)
 }
 
@@ -228,28 +228,63 @@ fn copy_dir_all(src: &Path, dst: &Path) -> Result<(), String> {
 
 /// Moves `src` into `dest`, safely handling Windows `ERROR_DIR_NOT_EMPTY` (os error 145)
 /// when `dest` already exists or is briefly locked by Defender/Explorer.
+/// Preserves an existing `.local/` prepared-resources directory across build updates
+/// and rolls back on failure so `.local/` is never lost.
 fn replace_build_dir(src: &Path, dest: &Path) -> Result<(), String> {
+    let mut trash_dir: Option<PathBuf> = None;
+
     if dest.exists() {
-        if fs::remove_dir_all(dest).is_err() && dest.exists() {
-            // Try moving the existing folder aside so rename can succeed cleanly
-            if let Some(parent) = dest.parent() {
-                let trash = parent.join(format!(".old-{}", uuid::Uuid::new_v4()));
-                if fs::rename(dest, &trash).is_ok() {
-                    let _ = fs::remove_dir_all(&trash);
+        // First try moving `dest` aside atomically. If `dest` is locked (e.g. horizon-client running),
+        // we leave `dest/.local` untouched and fall back to in-place copy below.
+        if let Some(parent) = dest.parent() {
+            let trash = parent.join(format!(".old-{}", uuid::Uuid::new_v4()));
+            if fs::rename(dest, &trash).is_ok() {
+                let trash_local = trash.join(".local");
+                let src_local = src.join(".local");
+                if trash_local.is_dir() && !src_local.exists() {
+                    let _ = fs::rename(&trash_local, &src_local);
                 }
+                trash_dir = Some(trash);
             }
         }
     }
 
-    match fs::rename(src, dest) {
-        Ok(()) => Ok(()),
-        Err(_) => {
-            // Fallback: copy files over in-place (avoids Windows os error 145 on non-empty target)
-            copy_dir_all(src, dest)?;
-            let _ = fs::remove_dir_all(src);
-            Ok(())
+    if !dest.exists() {
+        match fs::rename(src, dest) {
+            Ok(()) => {
+                if let Some(trash) = trash_dir {
+                    let _ = fs::remove_dir_all(&trash);
+                }
+                return Ok(());
+            }
+            Err(_) => {
+                if let Err(e) = copy_dir_all(src, dest) {
+                    let _ = fs::remove_dir_all(dest);
+                    if let Some(trash) = trash_dir {
+                        let src_local = src.join(".local");
+                        let trash_local = trash.join(".local");
+                        if src_local.is_dir() && !trash_local.exists() {
+                            let _ = fs::rename(&src_local, &trash_local);
+                        }
+                        let _ = fs::rename(&trash, dest);
+                    }
+                    return Err(e);
+                }
+                let _ = fs::remove_dir_all(src);
+                if let Some(trash) = trash_dir {
+                    let _ = fs::remove_dir_all(&trash);
+                }
+                return Ok(());
+            }
         }
     }
+
+    // `dest` still exists (could not be renamed aside). Copy files in-place without disturbing `dest/.local`.
+    let res = copy_dir_all(src, dest);
+    if res.is_ok() {
+        let _ = fs::remove_dir_all(src);
+    }
+    res
 }
 
 /// Imports a Horizon game build from a folder or a `.zip` archive into `<data_root>/horizon/builds/`.
@@ -543,9 +578,10 @@ async fn ensure_prepared(
         let idx_val: Value = serde_json::from_str(&raw_idx).map_err(|e| e.to_string())?;
         if let Some(objects) = idx_val.get("objects").and_then(|o| o.as_object()) {
             let mut missing = Vec::new();
+            let mut seen_hashes = std::collections::HashSet::new();
             for (_name, obj) in objects {
                 if let Some(hash) = obj.get("hash").and_then(|h| h.as_str()) {
-                    if hash.len() >= 2 {
+                    if hash.len() >= 2 && hash.is_ascii() && seen_hashes.insert(hash.to_string()) {
                         let prefix = &hash[0..2];
                         let dest = assets_dir.join("objects").join(prefix).join(hash);
                         if !dest.exists() {
@@ -560,6 +596,7 @@ async fn ensure_prepared(
                 emit_progress(app, iid, "assets", 0, total_assets, "Assets");
                 let sem = Arc::new(Semaphore::new(16));
                 let done = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                let failed = Arc::new(std::sync::atomic::AtomicU64::new(0));
                 let mut handles = Vec::new();
                 for (url, dest, hash) in missing {
                     let ps = sem.clone();
@@ -567,9 +604,12 @@ async fn ensure_prepared(
                     let app_c = app.clone();
                     let iid_c = iid.to_string();
                     let d_c = done.clone();
+                    let f_c = failed.clone();
                     handles.push(tokio::spawn(async move {
                         let _p = ps.acquire().await.map_err(|e| e.to_string())?;
-                        let _ = download_file(&c, &url, &dest, Some(&hash)).await;
+                        if download_file(&c, &url, &dest, Some(&hash)).await.is_err() {
+                            f_c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
                         let n = d_c.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                         if n % 25 == 0 || n == total_assets {
                             emit_progress(&app_c, &iid_c, "assets", n, total_assets, "Assets");
@@ -579,6 +619,15 @@ async fn ensure_prepared(
                 }
                 for h in handles {
                     let _ = h.await;
+                }
+                let failed_count = failed.load(std::sync::atomic::Ordering::Relaxed);
+                if failed_count > 0 {
+                    emit_log(
+                        app,
+                        iid,
+                        "warn",
+                        format!("[Mono] Warning: {failed_count} asset files failed to download."),
+                    );
                 }
             }
         }
@@ -635,7 +684,16 @@ async fn ensure_prepared(
             let (a, i) = (app_p.clone(), iid_p.clone());
             std::thread::spawn(move || {
                 let mut lines = Vec::new();
-                for line in BufReader::new(err).lines().map_while(Result::ok) {
+                let mut reader = BufReader::new(err);
+                let mut buf = Vec::new();
+                while let Ok(n) = reader.read_until(b'\n', &mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    let line = String::from_utf8_lossy(&buf)
+                        .trim_end_matches(&['\r', '\n'][..])
+                        .to_string();
+                    buf.clear();
                     if !line.trim().is_empty() {
                         if lines.len() < 16 {
                             lines.push(line.clone());
@@ -648,7 +706,16 @@ async fn ensure_prepared(
         });
         let mut json_errors = Vec::new();
         if let Some(out) = child.stdout.take() {
-            for line in BufReader::new(out).lines().map_while(Result::ok) {
+            let mut reader = BufReader::new(out);
+            let mut buf = Vec::new();
+            while let Ok(n) = reader.read_until(b'\n', &mut buf) {
+                if n == 0 {
+                    break;
+                }
+                let line = String::from_utf8_lossy(&buf)
+                    .trim_end_matches(&['\r', '\n'][..])
+                    .to_string();
+                buf.clear();
                 if let Ok(v) = serde_json::from_str::<Value>(&line) {
                     if let Some(frac) = v.get("fraction").and_then(|f| f.as_f64()) {
                         let pct = (frac.clamp(0.0, 1.0) * 100.0).round() as u64;
@@ -743,28 +810,48 @@ pub async fn launch(
     let iid = inst.id.clone();
     emit_status(&app, &iid, "launching", None);
 
-    let build = match find_build() {
-        Some(b) if b.prepared || b.prepare.is_some() => b,
-        _ => {
-            emit_log(
-                &app,
-                &iid,
-                "info",
-                "[Mono] Complete Horizon build not found locally. Downloading build archive..."
-                    .to_string(),
-            );
-            if let Err(e) = download_latest_build(&app, Some(&iid)).await {
+    let mut build = match find_build() {
+        Some(b) if b.prepared || b.prepare.is_some() => Some(b),
+        _ => None,
+    };
+
+    // If no complete local build exists, or if a newer official nightly is available,
+    // automatically download & install the latest nightly from playhorizon.dev.
+    let needs_download = match &build {
+        None => true,
+        Some(b) if b.tag == "nightly" => check_nightly_update_available(&b.dir).await,
+        Some(_) => check_nightly_update_available(&builds_dir().join("nightly")).await,
+    };
+
+    if needs_download {
+        let msg = if build.is_none() {
+            "[Mono] Horizon build not found locally. Downloading latest nightly..."
+        } else {
+            "[Mono] Newer Horizon nightly available. Updating..."
+        };
+        emit_log(&app, &iid, "info", msg.to_string());
+        match download_latest_build(&app, Some(&iid)).await {
+            Ok(_) => {
+                build = find_build();
+            }
+            Err(e) if build.is_none() => {
                 emit_status(&app, &iid, "idle", None);
                 return Err(e);
             }
-            match find_build() {
-                Some(b) => b,
-                None => {
-                    emit_status(&app, &iid, "idle", None);
-                    return Err("Downloaded Horizon build verification failed".into());
-                }
+            Err(e) => {
+                emit_log(
+                    &app,
+                    &iid,
+                    "warn",
+                    format!("[Mono] Nightly update skipped ({e}); using existing local build."),
+                );
             }
         }
+    }
+
+    let Some(build) = build else {
+        emit_status(&app, &iid, "idle", None);
+        return Err("Downloaded Horizon build verification failed".into());
     };
 
     emit_log(
@@ -816,6 +903,7 @@ pub async fn launch(
         .arg(&home)
         .arg("--home")
         .arg(&home);
+    let mut session_file_to_cleanup: Option<PathBuf> = None;
     if let Some(acc) = account {
         if acc.account_type == AccountType::Microsoft {
             if let Some(token) = acc.access_token.as_deref().filter(|t| !t.is_empty()) {
@@ -829,8 +917,12 @@ pub async fn launch(
                     "user_type": "msa",
                     "xuid": "",
                 });
-                fs::write(&session_path, body.to_string()).map_err(|e| e.to_string())?;
+                if let Err(e) = fs::write(&session_path, body.to_string()) {
+                    emit_status(&app, &iid, "idle", None);
+                    return Err(e.to_string());
+                }
                 cmd.arg("--session-file").arg(&session_path);
+                session_file_to_cleanup = Some(session_path);
             } else {
                 cmd.args(["--name", acc.username.as_str()]);
             }
@@ -860,20 +952,45 @@ pub async fn launch(
     }
 
     let mut child: Child = cmd.spawn().map_err(|e| {
+        if let Some(ref p) = session_file_to_cleanup {
+            let _ = fs::remove_file(p);
+        }
         emit_status(&app, &iid, "idle", None);
         format!("Failed starting Horizon client: {e}")
     })?;
     let pid = child.id();
-    running.lock().map_err(|_| "Lock error")?.insert(iid.clone(), pid);
+    if let Ok(mut map) = running.lock() {
+        map.insert(iid.clone(), crate::minecraft::RunningEntry { pid, stopping: false });
+    } else {
+        if let Some(ref p) = session_file_to_cleanup {
+            let _ = fs::remove_file(p);
+        }
+        emit_status(&app, &iid, "idle", None);
+        return Err("Lock error".into());
+    }
 
-    inst.last_played = Some(Utc::now().to_rfc3339());
-    let _ = storage::save_instance(&inst);
+    if let Some(mut fresh) = storage::load_instances().into_iter().find(|i| i.id == iid) {
+        fresh.last_played = Some(Utc::now().to_rfc3339());
+        let _ = storage::save_instance(&fresh);
+    } else {
+        inst.last_played = Some(Utc::now().to_rfc3339());
+        let _ = storage::save_instance(&inst);
+    }
     emit_status(&app, &iid, "running", None);
 
     if let Some(out) = child.stdout.take() {
         let (a, i) = (app.clone(), iid.clone());
         std::thread::spawn(move || {
-            for line in BufReader::new(out).lines().map_while(Result::ok) {
+            let mut reader = BufReader::new(out);
+            let mut buf = Vec::new();
+            while let Ok(n) = reader.read_until(b'\n', &mut buf) {
+                if n == 0 {
+                    break;
+                }
+                let line = String::from_utf8_lossy(&buf)
+                    .trim_end_matches(&['\r', '\n'][..])
+                    .to_string();
+                buf.clear();
                 emit_log(&a, &i, "info", line);
             }
         });
@@ -881,7 +998,16 @@ pub async fn launch(
     if let Some(err) = child.stderr.take() {
         let (a, i) = (app.clone(), iid.clone());
         std::thread::spawn(move || {
-            for line in BufReader::new(err).lines().map_while(Result::ok) {
+            let mut reader = BufReader::new(err);
+            let mut buf = Vec::new();
+            while let Ok(n) = reader.read_until(b'\n', &mut buf) {
+                if n == 0 {
+                    break;
+                }
+                let line = String::from_utf8_lossy(&buf)
+                    .trim_end_matches(&['\r', '\n'][..])
+                    .to_string();
+                buf.clear();
                 emit_log(&a, &i, "error", line);
             }
         });
@@ -890,22 +1016,32 @@ pub async fn launch(
     let started = std::time::Instant::now();
     std::thread::spawn(move || {
         let status = child.wait();
-        if let Ok(mut map) = running.lock() {
-            map.remove(&iid);
+        if let Some(ref p) = session_file_to_cleanup {
+            let _ = fs::remove_file(p);
         }
+        let was_stopped = running
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(&iid))
+            .is_some_and(|e| e.stopping);
         let elapsed = started.elapsed().as_secs();
         if let Some(mut updated) = storage::load_instances().into_iter().find(|i| i.id == iid) {
             updated.play_time_sec += elapsed;
             let _ = storage::save_instance(&updated);
         }
         let code = status.ok().and_then(|s| s.code()).unwrap_or(-1);
+        let clean_exit = code == 0 || was_stopped;
         emit_log(
             &app,
             &iid,
-            if code == 0 { "info" } else { "error" },
-            format!("[Mono] Horizon exited with code {code}"),
+            if clean_exit { "info" } else { "error" },
+            if was_stopped {
+                "[Mono] Horizon stopped by user".to_string()
+            } else {
+                format!("[Mono] Horizon exited with code {code}")
+            },
         );
-        emit_status(&app, &iid, if code == 0 { "idle" } else { "crashed" }, Some(code));
+        emit_status(&app, &iid, if clean_exit { "idle" } else { "crashed" }, Some(code));
         if storage::load_settings().close_on_launch {
             if let Some(win) = app.get_webview_window("main") {
                 let _ = win.show();
@@ -1461,143 +1597,138 @@ pub async fn download_client(
     Ok(final_path.to_string_lossy().to_string())
 }
 
-const OFFICIAL_HORIZON_REPO: &str = "horizon-rust/horizon";
+const PLAYHORIZON_NIGHTLY_BASE: &str = "https://dl.playhorizon.dev/nightly";
 const FALLBACK_HORIZON_URL: &str =
     "https://github.com/apc1338/mono-launcher/releases/download/v0.1.8/horizon-windows-x64.zip";
 const FALLBACK_HORIZON_TAG: &str = "horizon-26.3";
 const FALLBACK_HORIZON_ASSET: &str = "horizon-windows-x64.zip";
-
-#[derive(Debug, serde::Deserialize)]
-struct HorizonGhRelease {
-    tag_name: String,
-    #[serde(default)]
-    draft: bool,
-    #[serde(default)]
-    assets: Vec<HorizonGhAsset>,
-}
-
-#[derive(Debug, serde::Deserialize)]
-struct HorizonGhAsset {
-    name: String,
-    browser_download_url: String,
-}
 
 struct ResolvedHorizonRelease {
     repo: &'static str,
     tag: String,
     asset_name: String,
     download_url: String,
+    expected_sha256: Option<String>,
 }
 
-fn pick_platform_archive<'a>(assets: &'a [HorizonGhAsset]) -> Option<&'a HorizonGhAsset> {
-    let zips: Vec<&HorizonGhAsset> = assets
-        .iter()
-        .filter(|a| a.name.to_ascii_lowercase().ends_with(".zip"))
-        .collect();
-    if zips.is_empty() {
-        return None;
+fn nightly_asset_name() -> &'static str {
+    #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+    {
+        return "horizon-windows-arm64.zip";
     }
-
-    #[cfg(target_os = "windows")]
-    let os_tokens: &[&str] = &["windows", "win64", "win32", "win"];
-    #[cfg(target_os = "macos")]
-    let os_tokens: &[&str] = &["macos", "darwin", "osx", "mac"];
-    #[cfg(target_os = "linux")]
-    let os_tokens: &[&str] = &["linux"];
-
-    #[cfg(target_arch = "x86_64")]
-    let arch_tokens: &[&str] = &["x64", "x86_64", "amd64"];
-    #[cfg(target_arch = "aarch64")]
-    let arch_tokens: &[&str] = &["arm64", "aarch64"];
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    let arch_tokens: &[&str] = &[];
-
-    let matches_os = |name: &str| os_tokens.iter().any(|t| name.contains(t));
-    let matches_arch = |name: &str| arch_tokens.is_empty() || arch_tokens.iter().any(|t| name.contains(t));
-
-    // Prefer OS + arch match, then OS match, then any zip
-    zips.iter()
-        .copied()
-        .find(|a| {
-            let low = a.name.to_ascii_lowercase();
-            matches_os(&low) && matches_arch(&low)
-        })
-        .or_else(|| {
-            zips.iter()
-                .copied()
-                .find(|a| matches_os(&a.name.to_ascii_lowercase()))
-        })
-        .or_else(|| zips.first().copied())
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        return "horizon-macos-arm64.zip";
+    }
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    {
+        return "horizon-macos-x64.zip";
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        return "horizon-linux-arm64.zip";
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        return "horizon-linux-x64.zip";
+    }
+    #[cfg(not(any(
+        all(target_os = "windows", target_arch = "aarch64"),
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "macos", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64"),
+    )))]
+    {
+        "horizon-windows-x64.zip"
+    }
 }
 
-async fn fetch_repo_latest_release(
+fn parse_sha256sums_for(body: &str, filename: &str) -> Option<String> {
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let (Some(hash), Some(raw_name)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let name = raw_name.trim_start_matches('*');
+        if name == filename && hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+async fn fetch_nightly_release(
     client: &reqwest::Client,
-    repo: &'static str,
+    timeout_secs: u64,
 ) -> Result<ResolvedHorizonRelease, String> {
-    let latest_url = format!("https://api.github.com/repos/{repo}/releases/latest");
+    let asset = nightly_asset_name();
+    let sums_url = format!("{PLAYHORIZON_NIGHTLY_BASE}/SHA256SUMS");
     let resp = client
-        .get(&latest_url)
-        .header("Accept", "application/vnd.github+json")
-        .timeout(std::time::Duration::from_secs(12))
+        .get(&sums_url)
+        .timeout(std::time::Duration::from_secs(timeout_secs))
         .send()
         .await
-        .map_err(|e| format!("{repo}: {e}"))?;
+        .map_err(|e| format!("playhorizon.dev: {e}"))?;
 
-    let release: HorizonGhRelease = if resp.status().is_success() {
-        resp.json()
-            .await
-            .map_err(|e| format!("{repo}: invalid release JSON: {e}"))?
-    } else {
-        // If `/releases/latest` returned 404 (e.g. only prereleases), try listing releases
-        let list_url = format!("https://api.github.com/repos/{repo}/releases?per_page=5");
-        let list_resp = client
-            .get(&list_url)
-            .header("Accept", "application/vnd.github+json")
-            .timeout(std::time::Duration::from_secs(12))
-            .send()
-            .await
-            .map_err(|e| format!("{repo}: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("playhorizon.dev SHA256SUMS HTTP {}", resp.status()));
+    }
 
-        if !list_resp.status().is_success() {
-            return Err(format!("{repo}: HTTP {}", list_resp.status()));
-        }
-
-        let releases: Vec<HorizonGhRelease> = list_resp
-            .json()
-            .await
-            .map_err(|e| format!("{repo}: invalid releases list JSON: {e}"))?;
-
-        releases
-            .into_iter()
-            .find(|r| !r.draft && pick_platform_archive(&r.assets).is_some())
-            .ok_or_else(|| format!("{repo}: no suitable release archive found"))?
-    };
-
-    let asset = pick_platform_archive(&release.assets)
-        .ok_or_else(|| format!("{repo} ({}): no .zip archive asset for this platform", release.tag_name))?;
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| format!("playhorizon.dev: {e}"))?;
+    let expected_sha256 = parse_sha256sums_for(&body, asset)
+        .ok_or_else(|| format!("playhorizon.dev: {asset} not found in SHA256SUMS"))?;
 
     Ok(ResolvedHorizonRelease {
-        repo,
-        tag: release.tag_name,
-        asset_name: asset.name.clone(),
-        download_url: asset.browser_download_url.clone(),
+        repo: "playhorizon.dev",
+        tag: "nightly".to_string(),
+        asset_name: asset.to_string(),
+        download_url: format!("{PLAYHORIZON_NIGHTLY_BASE}/{asset}"),
+        expected_sha256: Some(expected_sha256),
     })
+}
+
+/// Checks `dl.playhorizon.dev/nightly/SHA256SUMS` (fast 5s timeout) and returns `true`
+/// if a newer nightly archive exists than the one recorded in `<build_dir>/.sha256`.
+/// Returns `false` silently when offline or unreachable.
+async fn check_nightly_update_available(nightly_dir: &Path) -> bool {
+    let Ok(client) = http_client() else {
+        return false;
+    };
+    let Ok(rel) = fetch_nightly_release(&client, 5).await else {
+        return false;
+    };
+    let Some(remote_hash) = rel.expected_sha256 else {
+        return false;
+    };
+    let local_hash = fs::read_to_string(nightly_dir.join(".sha256"))
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase());
+    local_hash.as_deref() != Some(remote_hash.as_str())
 }
 
 async fn resolve_latest_horizon_release(
     client: &reqwest::Client,
 ) -> Result<ResolvedHorizonRelease, String> {
-    match fetch_repo_latest_release(client, OFFICIAL_HORIZON_REPO).await {
+    match fetch_nightly_release(client, 12).await {
         Ok(rel) => Ok(rel),
         Err(official_err) => {
             println!(
-                "[horizon] Official repo unreachable ({official_err}), falling back to {FALLBACK_HORIZON_URL}"
+                "[horizon] Official nightly unreachable ({official_err}), falling back to {FALLBACK_HORIZON_URL}"
             );
             Ok(ResolvedHorizonRelease {
                 repo: "apc1338/mono-launcher",
                 tag: FALLBACK_HORIZON_TAG.to_string(),
                 asset_name: FALLBACK_HORIZON_ASSET.to_string(),
                 download_url: FALLBACK_HORIZON_URL.to_string(),
+                expected_sha256: None,
             })
         }
     }
@@ -1631,6 +1762,7 @@ pub async fn download_latest_build(
     instance_id: Option<&str>,
 ) -> Result<HorizonBuildStatus, String> {
     use futures_util::StreamExt;
+    use sha2::{Digest, Sha256};
     use std::time::{Duration, Instant};
 
     let client = http_client()?;
@@ -1696,6 +1828,7 @@ pub async fn download_latest_build(
     let mut last_emit_bytes: u64 = 0;
     let mut magic = [0u8; 2];
     let mut magic_len: usize = 0;
+    let mut hasher = Sha256::new();
 
     while let Some(chunk_res) = stream.next().await {
         let chunk = match chunk_res {
@@ -1719,6 +1852,8 @@ pub async fn download_latest_build(
                 );
             }
         }
+
+        hasher.update(&chunk);
 
         if let Err(e) = file.write_all(&chunk).await {
             drop(file);
@@ -1765,6 +1900,17 @@ pub async fn download_latest_build(
     }
     drop(file);
 
+    let actual_sha256 = hex::encode(hasher.finalize());
+    if let Some(ref expected) = rel.expected_sha256 {
+        if !actual_sha256.eq_ignore_ascii_case(expected) {
+            let _ = tokio::fs::remove_file(&tmp_zip).await;
+            return Err(format!(
+                "SHA-256 mismatch for {} (expected {}, got {})",
+                rel.asset_name, expected, actual_sha256
+            ));
+        }
+    }
+
     let final_total = if total > 0 { total } else { downloaded };
     let _ = app.emit(
         EVENT_DOWNLOAD_PROGRESS,
@@ -1786,6 +1932,7 @@ pub async fn download_latest_build(
 
     let safe_tag = sanitize_build_tag(&rel.tag);
     let zip_for_extract = tmp_zip.clone();
+    let sha_marker = rel.expected_sha256.clone();
     let extract_res = tauri::async_runtime::spawn_blocking(move || -> Result<HorizonBuildStatus, String> {
         let res = (|| -> Result<HorizonBuildStatus, String> {
             let file = fs::File::open(&zip_for_extract).map_err(|e| e.to_string())?;
@@ -1853,11 +2000,16 @@ pub async fn download_latest_build(
             };
 
             let dest = root_builds.join(&safe_tag);
-            if extracted_root == temp_dir {
-                replace_build_dir(&temp_dir, &dest)?;
+            let replace_res = if extracted_root == temp_dir {
+                replace_build_dir(&temp_dir, &dest)
             } else {
-                replace_build_dir(&extracted_root, &dest)?;
-                let _ = fs::remove_dir_all(&temp_dir);
+                replace_build_dir(&extracted_root, &dest)
+            };
+            let _ = fs::remove_dir_all(&temp_dir);
+            replace_res?;
+
+            if let Some(sha) = sha_marker {
+                let _ = fs::write(dest.join(".sha256"), sha);
             }
 
             let b = inspect_build_dir(&dest, safe_tag)
@@ -1895,4 +2047,41 @@ pub async fn download_latest_build(
 #[tauri::command]
 pub async fn download_latest_horizon_build(app: AppHandle) -> Result<HorizonBuildStatus, String> {
     download_latest_build(&app, None).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_sha256sums_skips_comments_and_single_token_lines() {
+        let hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let body = format!(
+            "# comment\nheader-only-token\n\n{hash}  *horizon-windows-x64.zip\n"
+        );
+        assert_eq!(
+            parse_sha256sums_for(&body, "horizon-windows-x64.zip").as_deref(),
+            Some(hash)
+        );
+        assert!(parse_sha256sums_for(&body, "missing.zip").is_none());
+    }
+
+    #[test]
+    fn replace_build_dir_preserves_local_resources() {
+        let base = std::env::temp_dir().join(format!("mono-horizon-test-{}", uuid::Uuid::new_v4()));
+        let dest = base.join("nightly");
+        let src = base.join(".tmp-src");
+        fs::create_dir_all(dest.join(".local")).unwrap();
+        fs::write(dest.join(".local").join("keep.txt"), "ok").unwrap();
+        fs::write(dest.join("old.bin"), "old").unwrap();
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("new.bin"), "new").unwrap();
+
+        replace_build_dir(&src, &dest).unwrap();
+        assert_eq!(fs::read_to_string(dest.join(".local").join("keep.txt")).unwrap(), "ok");
+        assert_eq!(fs::read_to_string(dest.join("new.bin")).unwrap(), "new");
+        assert!(!dest.join("old.bin").exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

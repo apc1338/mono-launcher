@@ -3,7 +3,65 @@ use base64::Engine;
 use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+fn content_meta_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+/// Validates that `name` is a single safe filename / child directory name
+/// (no `.`, `..`, path separators, NUL bytes, or Windows drive/colon prefixes).
+pub fn safe_single_component(name: &str) -> Result<&str, String> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains(':')
+        || name.contains('\0')
+    {
+        return Err("Invalid file or folder name".into());
+    }
+    let mut comps = Path::new(name).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => Ok(name),
+        _ => Err("Invalid file or folder name".into()),
+    }
+}
+
+/// Validates and normalizes a relative path (e.g. from archive entries or manifests),
+/// rejecting absolute paths, drive letters (`C:...`), `..` traversal, and empty paths.
+pub fn safe_rel_path(raw: &str) -> Result<PathBuf, String> {
+    if raw.contains('\0') {
+        return Err("Invalid relative path".into());
+    }
+    let normalized = raw.replace('\\', "/");
+    if normalized.starts_with('/') {
+        return Err("Absolute path is not allowed".into());
+    }
+    let mut out = PathBuf::new();
+    for seg in normalized.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." || seg.contains(':') {
+            return Err(format!("Unsafe path segment in '{raw}'"));
+        }
+        out.push(seg);
+    }
+    if out.as_os_str().is_empty() {
+        return Err("Empty relative path".into());
+    }
+    // Double-check with OS Path components (guards against any platform-specific prefix)
+    for comp in out.components() {
+        if !matches!(comp, Component::Normal(_)) {
+            return Err(format!("Unsafe path component in '{raw}'"));
+        }
+    }
+    Ok(out)
+}
 
 pub fn default_data_dir() -> PathBuf {
     dirs::data_dir()
@@ -186,6 +244,14 @@ pub fn clone_instance(src_id: &str, new_name: String) -> Result<Instance, String
     cloned.sort_order = None;
 
     save_instance(&cloned)?;
+    let src_root = instance_dir(src_id);
+    let dst_root = instance_dir(&cloned.id);
+    for meta_file in ["content-meta.json", "custom_loader.json", "modpack.json"] {
+        let s = src_root.join(meta_file);
+        if s.is_file() {
+            let _ = fs::copy(&s, dst_root.join(meta_file));
+        }
+    }
     let src_game = instance_game_dir(src_id);
     let dst_game = instance_game_dir(&cloned.id);
     for folder in ["mods", "config", "resourcepacks", "shaderpacks"] {
@@ -226,9 +292,86 @@ pub fn load_content_meta(instance_id: &str) -> HashMap<String, ContentMetaEntry>
 }
 
 pub fn save_content_meta_entry(instance_id: &str, filename: &str, entry: ContentMetaEntry) {
+    let _guard = content_meta_lock().lock();
     let mut map = load_content_meta(instance_id);
-    let base = filename.trim_end_matches(".disabled").to_string();
+    let base = filename
+        .strip_suffix(".disabled")
+        .unwrap_or(filename)
+        .to_string();
     map.insert(base, entry);
+    let path = instance_dir(instance_id).join("content-meta.json");
+    if let Ok(json) = serde_json::to_string_pretty(&map) {
+        let _ = fs::write(path, json);
+    }
+}
+
+pub fn remove_content_meta_entry(instance_id: &str, base_filename: &str) {
+    let _guard = content_meta_lock().lock();
+    let mut map = load_content_meta(instance_id);
+    let base = base_filename
+        .strip_suffix(".disabled")
+        .unwrap_or(base_filename);
+    if map.remove(base).is_some() {
+        let path = instance_dir(instance_id).join("content-meta.json");
+        if let Ok(json) = serde_json::to_string_pretty(&map) {
+            let _ = fs::write(path, json);
+        }
+    }
+}
+
+pub fn save_content_meta_bulk(instance_id: &str, entries: Vec<(String, ContentMetaEntry)>) {
+    if entries.is_empty() {
+        return;
+    }
+    let _guard = content_meta_lock().lock();
+    let mut map = load_content_meta(instance_id);
+    for (filename, entry) in entries {
+        let base = filename
+            .strip_suffix(".disabled")
+            .unwrap_or(&filename)
+            .to_string();
+        map.insert(base, entry);
+    }
+    let path = instance_dir(instance_id).join("content-meta.json");
+    if let Ok(json) = serde_json::to_string_pretty(&map) {
+        let _ = fs::write(path, json);
+    }
+}
+
+/// Removes older files in `subfolder` tracked in `content-meta.json` under the same
+/// `(source, project_id)` when installing a different filename for that project (prevents duplicate JARs).
+pub fn remove_older_project_files(
+    instance_id: &str,
+    subfolder: &str,
+    source: &str,
+    project_id: &str,
+    keep_filename: &str,
+) {
+    let _guard = content_meta_lock().lock();
+    let mut map = load_content_meta(instance_id);
+    let keep_base = keep_filename
+        .strip_suffix(".disabled")
+        .unwrap_or(keep_filename);
+    let stale_keys: Vec<String> = map
+        .iter()
+        .filter(|(k, v)| {
+            v.source.as_deref() == Some(source)
+                && v.project_id.as_deref() == Some(project_id)
+                && !k.eq_ignore_ascii_case(keep_base)
+        })
+        .map(|(k, _)| k.clone())
+        .collect();
+    if stale_keys.is_empty() {
+        return;
+    }
+    let dir = instance_game_dir(instance_id).join(subfolder);
+    for key in &stale_keys {
+        if safe_single_component(key).is_ok() {
+            let _ = fs::remove_file(dir.join(key));
+            let _ = fs::remove_file(dir.join(format!("{key}.disabled")));
+        }
+        map.remove(key);
+    }
     let path = instance_dir(instance_id).join("content-meta.json");
     if let Ok(json) = serde_json::to_string_pretty(&map) {
         let _ = fs::write(path, json);
@@ -342,7 +485,7 @@ pub fn list_instance_content(instance_id: &str, kind: &str) -> Vec<InstalledCont
         }
         let filename = entry.file_name().to_string_lossy().to_string();
         let enabled = !filename.ends_with(".disabled");
-        let base_name = filename.trim_end_matches(".disabled");
+        let base_name = filename.strip_suffix(".disabled").unwrap_or(&filename);
         let is_valid = match kind {
             "mod" => base_name.ends_with(".jar") || base_name.ends_with(".hmod"),
             _ => base_name.ends_with(".zip") || base_name.ends_with(".jar"),
@@ -386,22 +529,27 @@ pub fn list_instance_content(instance_id: &str, kind: &str) -> Vec<InstalledCont
 }
 
 pub fn toggle_instance_content(instance_id: &str, kind: &str, filename: &str) -> Result<String, String> {
+    safe_single_component(filename)?;
     let dir = instance_game_dir(instance_id).join(content_subfolder(kind));
     let src = dir.join(filename);
     if !src.exists() {
         return Err("File not found".into());
     }
-    let new_name = if filename.ends_with(".disabled") {
-        filename.trim_end_matches(".disabled").to_string()
+    let new_name = if let Some(stripped) = filename.strip_suffix(".disabled") {
+        stripped.to_string()
     } else {
         format!("{filename}.disabled")
     };
     let dst = dir.join(&new_name);
+    if dst.exists() {
+        return Err(format!("Target file '{new_name}' already exists"));
+    }
     fs::rename(&src, &dst).map_err(|e| e.to_string())?;
     Ok(new_name)
 }
 
 pub fn delete_instance_content(instance_id: &str, kind: &str, filename: &str) -> Result<(), String> {
+    safe_single_component(filename)?;
     let path = instance_game_dir(instance_id)
         .join(content_subfolder(kind))
         .join(filename);
@@ -447,4 +595,47 @@ pub fn install_custom_loader(instance_id: &str, src: &str) -> Result<String, Str
     let raw = raw.trim_start_matches('\u{feff}');
     fs::write(dir.join("custom_loader.json"), raw).map_err(|e| e.to_string())?;
     Ok(label)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn safe_single_component_blocks_traversal_and_drives() {
+        assert!(safe_single_component("sodium-0.6.jar").is_ok());
+        assert!(safe_single_component("mod.jar.disabled").is_ok());
+        for bad in ["", ".", "..", "a/b", "a\\b", "C:foo", "C:\\evil.exe", "a\0b"] {
+            assert!(
+                safe_single_component(bad).is_err(),
+                "expected '{bad}' to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn safe_rel_path_blocks_zip_slip_and_drive_prefixes() {
+        assert_eq!(safe_rel_path("./mods/foo.jar").unwrap(), PathBuf::from("mods/foo.jar"));
+        assert_eq!(
+            safe_rel_path("config\\sub\\a.toml").unwrap(),
+            PathBuf::from("config/sub/a.toml")
+        );
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../evil.txt",
+            "mods/../../evil.jar",
+            "/etc/passwd",
+            "\\Windows\\win.ini",
+            "C:/Users/evil.bat",
+            "C:\\Users\\evil.bat",
+            "D:secret.txt",
+        ] {
+            assert!(
+                safe_rel_path(bad).is_err(),
+                "expected '{bad}' to be rejected"
+            );
+        }
+    }
 }

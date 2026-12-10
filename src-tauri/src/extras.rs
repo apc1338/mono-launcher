@@ -120,12 +120,13 @@ pub fn set_instance_icon(instance_id: &str, image_path: Option<&str>) -> Result<
 // ---------------------------------------------------------------------------
 
 pub fn add_local_content(instance_id: &str, kind: &str, paths: &[String]) -> Result<u32, String> {
-    let dest_dir = storage::instance_game_dir(instance_id).join(storage::content_subfolder(kind));
-    fs::create_dir_all(&dest_dir).map_err(|e| e.to_string())?;
-    let is_rust = storage::load_instances()
+    let inst = storage::load_instances()
         .into_iter()
         .find(|i| i.id == instance_id)
-        .is_some_and(|i| i.edition == crate::horizon::RUST_EDITION);
+        .ok_or_else(|| "Instance not found".to_string())?;
+    let is_rust = inst.edition == crate::horizon::RUST_EDITION;
+    let dest_dir = storage::instance_game_dir(instance_id).join(storage::content_subfolder(kind));
+    fs::create_dir_all(&dest_dir).map_err(|e| e.to_string())?;
     let mut added = 0u32;
 
     for raw in paths {
@@ -259,38 +260,40 @@ pub async fn check_content_updates(
                     "game_versions": [inst.mc_version.clone()],
                 }))
                 .send()
-                .await;
+                .await
+                .map_err(|e| format!("Modrinth update check failed: {e}"))?;
 
-            if let Ok(r) = resp {
-                if r.status().is_success() {
-                    if let Ok(map) = r.json::<HashMap<String, MrUpdateVersion>>().await {
-                        for (filename, _base, sha1, meta) in &mr_candidates {
-                            if let Some(ver) = map.get(sha1) {
-                                let primary = ver
-                                    .files
-                                    .iter()
-                                    .find(|f| f.primary)
-                                    .or_else(|| ver.files.first());
-                                if let Some(pf) = primary {
-                                    let latest_sha1 = pf.hashes.get("sha1").map(|s| s.as_str());
-                                    if latest_sha1
-                                        .map(|ls| !ls.eq_ignore_ascii_case(sha1))
-                                        .unwrap_or(false)
-                                    {
-                                        updates.push(ContentUpdate {
-                                            filename: filename.clone(),
-                                            source: "modrinth".into(),
-                                            project_id: ver.project_id.clone(),
-                                            current_version: meta
-                                                .as_ref()
-                                                .and_then(|m| m.version.clone()),
-                                            latest_version_id: ver.id.clone(),
-                                            latest_version_number: ver.version_number.clone(),
-                                            latest_filename: pf.filename.clone(),
-                                        });
-                                    }
-                                }
-                            }
+            if !resp.status().is_success() {
+                return Err(format!("Modrinth update API HTTP {}", resp.status()));
+            }
+            let map: HashMap<String, MrUpdateVersion> = resp
+                .json()
+                .await
+                .map_err(|e| format!("Invalid Modrinth update response: {e}"))?;
+            for (filename, _base, sha1, meta) in &mr_candidates {
+                if let Some(ver) = map.get(sha1) {
+                    let primary = ver
+                        .files
+                        .iter()
+                        .find(|f| f.primary)
+                        .or_else(|| ver.files.first());
+                    if let Some(pf) = primary {
+                        let latest_sha1 = pf.hashes.get("sha1").map(|s| s.as_str());
+                        if latest_sha1
+                            .map(|ls| !ls.eq_ignore_ascii_case(sha1))
+                            .unwrap_or(false)
+                        {
+                            updates.push(ContentUpdate {
+                                filename: filename.clone(),
+                                source: "modrinth".into(),
+                                project_id: ver.project_id.clone(),
+                                current_version: meta
+                                    .as_ref()
+                                    .and_then(|m| m.version.clone()),
+                                latest_version_id: ver.id.clone(),
+                                latest_version_number: ver.version_number.clone(),
+                                latest_filename: pf.filename.clone(),
+                            });
                         }
                     }
                 }
@@ -370,13 +373,17 @@ pub async fn apply_content_update(
     project_id: &str,
     version_id: &str,
 ) -> Result<String, String> {
+    storage::safe_single_component(current_filename)?;
     let inst = storage::load_instances()
         .into_iter()
         .find(|i| i.id == instance_id)
         .ok_or_else(|| "Instance not found".to_string())?;
 
     let was_disabled = current_filename.ends_with(".disabled");
-    let old_base = current_filename.trim_end_matches(".disabled").to_string();
+    let old_base = current_filename
+        .strip_suffix(".disabled")
+        .unwrap_or(current_filename)
+        .to_string();
     let catalog_type = kind_to_catalog_type(kind);
     let loader_str = match inst.loader {
         LoaderType::Fabric => Some("fabric"),
@@ -387,7 +394,7 @@ pub async fn apply_content_update(
     };
 
     let res = if source == "curseforge" {
-        curseforge::install_project_version(
+        curseforge::install_project_version_with_overwrite(
             instance_id,
             project_id,
             Some(version_id),
@@ -395,16 +402,18 @@ pub async fn apply_content_update(
             &inst.mc_version,
             loader_str,
             true,
+            true,
         )
         .await?
     } else {
-        modrinth::install_project_version(
+        modrinth::install_project_version_with_overwrite(
             instance_id,
             project_id,
             Some(version_id),
             catalog_type,
             &inst.mc_version,
             loader_str,
+            true,
             true,
         )
         .await?
@@ -413,15 +422,7 @@ pub async fn apply_content_update(
     let dir = storage::instance_game_dir(instance_id).join(storage::content_subfolder(kind));
     if !res.filename.eq_ignore_ascii_case(&old_base) {
         let _ = fs::remove_file(dir.join(current_filename));
-        let mut meta_map = storage::load_content_meta(instance_id);
-        if meta_map.remove(&old_base).is_some() {
-            if let Ok(json) = serde_json::to_string_pretty(&meta_map) {
-                let _ = fs::write(
-                    storage::instance_dir(instance_id).join("content-meta.json"),
-                    json,
-                );
-            }
-        }
+        storage::remove_content_meta_entry(instance_id, &old_base);
     }
 
     if was_disabled {
@@ -429,7 +430,10 @@ pub async fn apply_content_update(
         let disabled_name = format!("{}.disabled", res.filename);
         let disabled_path = dir.join(&disabled_name);
         if fresh.exists() {
-            let _ = fs::rename(&fresh, &disabled_path);
+            if disabled_path.exists() {
+                let _ = fs::remove_file(&disabled_path);
+            }
+            fs::rename(&fresh, &disabled_path).map_err(|e| e.to_string())?;
             return Ok(disabled_name);
         }
     }
@@ -509,9 +513,7 @@ pub fn list_worlds(instance_id: &str) -> Vec<WorldInfo> {
 }
 
 fn safe_child_dir(base: &Path, name: &str) -> Result<PathBuf, String> {
-    if name.is_empty() || name.contains("..") || name.contains('/') || name.contains('\\') {
-        return Err("Invalid name".into());
-    }
+    storage::safe_single_component(name)?;
     Ok(base.join(name))
 }
 

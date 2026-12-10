@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Check, ExternalLink, FolderOpen, Loader2, RefreshCw, X } from "lucide-react";
 import type { Dict } from "../i18n";
 import { api } from "../lib/api";
@@ -151,23 +151,43 @@ export function PendingDownloadsModal({
   const [checking, setChecking] = useState(false);
   const [openedIds, setOpenedIds] = useState<Record<string, boolean>>({});
   const [error, setError] = useState<string | null>(null);
+  const aliveRef = useRef(true);
+  const itemsLenRef = useRef(items.length);
+  const onUpdatedRef = useRef(onUpdated);
+  const onCloseRef = useRef(onClose);
+  itemsLenRef.current = items.length;
+  onUpdatedRef.current = onUpdated;
+  onCloseRef.current = onClose;
+
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
 
   // Auto-watch the user's Downloads folder while this dialog is open
   useEffect(() => {
     if (items.length === 0) return;
+    let inFlight = false;
     const timer = setInterval(async () => {
+      if (inFlight || !aliveRef.current) return;
+      inFlight = true;
       try {
         const rem = await api.resolvePendingDownloads(instanceId);
-        if (rem.length !== items.length) {
-          onUpdated(rem);
-          if (rem.length === 0) onClose();
+        if (!aliveRef.current) return;
+        if (rem.length !== itemsLenRef.current) {
+          onUpdatedRef.current(rem);
+          if (rem.length === 0) onCloseRef.current();
         }
       } catch {
         // ignore background poll errors
+      } finally {
+        inFlight = false;
       }
     }, 2500);
     return () => clearInterval(timer);
-  }, [instanceId, items.length, onUpdated, onClose]);
+  }, [instanceId, items.length === 0]);
 
   const handleOpenOne = async (item: PendingDownload) => {
     setOpenedIds((prev) => ({ ...prev, [item.fileId]: true }));
@@ -179,6 +199,7 @@ export function PendingDownloadsModal({
     for (const it of items) next[it.fileId] = true;
     setOpenedIds((prev) => ({ ...prev, ...next }));
     for (const it of items) {
+      if (!aliveRef.current) break;
       await api.openExternalUrl(it.pageUrl);
       await new Promise((r) => setTimeout(r, 180));
     }

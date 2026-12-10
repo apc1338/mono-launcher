@@ -37,7 +37,7 @@ export const SIDEBAR_SNAP_THRESHOLD = 128;
 export type ActiveView =
   | { type: "home" }
   | { type: "instances" }
-  | { type: "instance"; instanceId: string; initialTab?: "mod" | "console" | "settings" }
+  | { type: "instance"; instanceId: string; initialTab?: "mod" | "console" | "settings"; tabNonce?: number }
   | { type: "modrinth"; initialKind?: "mod" | "shader" | "resourcepack" | "modpack"; targetInstanceId?: string }
   | { type: "settings" };
 
@@ -845,6 +845,7 @@ export function Sidebar({
         >
           {activeAccount ? (
             <img
+              key={activeAccount.username}
               src={`https://mc-heads.net/avatar/${encodeURIComponent(activeAccount.username)}/32`}
               alt={activeAccount.username}
               className="w-7 h-7 rounded-[6px] bg-[#232325] shrink-0 object-cover"

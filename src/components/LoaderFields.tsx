@@ -73,6 +73,11 @@ export function LoaderFields({
       return;
     }
     let alive = true;
+    const untouched = `${loader}|${mcVersion}` === initialKey.current;
+    if (!untouched) {
+      setLoaderVersions([]);
+      onLoaderVersion("");
+    }
     setLoadingLoader(true);
     api
       .fetchLoaderVersions(loader, mcVersion)
@@ -81,13 +86,14 @@ export function LoaderFields({
         setLoaderVersions(list);
         // keep the current choice when it is still valid, otherwise take the newest
         const cur = currentLoaderVersion.current;
-        const untouched = `${loader}|${mcVersion}` === initialKey.current;
         if (!list.includes(cur) && !(cur && untouched)) onLoaderVersion(list[0] ?? "");
       })
       .catch(() => {
         if (!alive) return;
         setLoaderVersions([]);
-        onLoaderVersion("");
+        if (!untouched) {
+          onLoaderVersion("");
+        }
       })
       .finally(() => alive && setLoadingLoader(false));
     return () => {

@@ -76,8 +76,16 @@ struct ElyErrorResponse {
     error: Option<String>,
 }
 
+fn auth_client() -> Result<Client, String> {
+    Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|e| e.to_string())
+}
+
 pub async fn authenticate_elyby(username: String, password: String) -> Result<Account, String> {
-    let client = Client::new();
+    let client = auth_client()?;
     let client_token = Uuid::new_v4().to_string();
     let payload = ElyAuthPayload {
         username: username.trim(),
@@ -110,7 +118,7 @@ pub async fn authenticate_elyby(username: String, password: String) -> Result<Ac
         .map_err(|e| format!("Invalid Ely.by response: {e}"))?;
 
     let raw_id = data.selected_profile.id.replace('-', "");
-    let formatted_uuid = if raw_id.len() == 32 {
+    let formatted_uuid = if raw_id.len() == 32 && raw_id.is_ascii() {
         format!(
             "{}-{}-{}-{}-{}",
             &raw_id[0..8],
@@ -140,13 +148,30 @@ struct AuthlibMeta {
     download_url: String,
 }
 
+fn is_valid_jar_file(path: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if meta.len() < 1024 {
+        return false;
+    }
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 2];
+    std::io::Read::read_exact(&mut f, &mut magic).is_ok() && &magic == b"PK"
+}
+
 pub async fn ensure_authlib_injector() -> Result<PathBuf, String> {
     let target = storage::data_root().join("authlib-injector.jar");
-    if target.exists() {
+    if is_valid_jar_file(&target) {
         return Ok(target);
     }
+    if target.exists() {
+        let _ = std::fs::remove_file(&target);
+    }
 
-    let client = Client::new();
+    let client = auth_client()?;
     let url = match client
         .get("https://authlib-injector.yushi.moe/artifact/latest.json")
         .send()
@@ -162,16 +187,34 @@ pub async fn ensure_authlib_injector() -> Result<PathBuf, String> {
         _ => "https://github.com/yushijinhun/authlib-injector/releases/download/v1.2.5/authlib-injector-1.2.5.jar".to_string(),
     };
 
-    let bytes = client
+    let resp = client
         .get(&url)
         .send()
         .await
-        .map_err(|e| format!("Failed downloading authlib-injector: {e}"))?
-        .bytes()
-        .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format!("Failed downloading authlib-injector: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!(
+            "Failed downloading authlib-injector: HTTP {}",
+            resp.status()
+        ));
+    }
+    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+    if bytes.len() < 1024 || &bytes[..2] != b"PK" {
+        return Err("Downloaded authlib-injector is not a valid JAR archive".into());
+    }
 
-    std::fs::write(&target, &bytes).map_err(|e| e.to_string())?;
+    let tmp = target.with_file_name(format!(".authlib-injector-{}.part", Uuid::new_v4()));
+    std::fs::write(&tmp, &bytes).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        e.to_string()
+    })?;
+    if let Err(e) = std::fs::rename(&tmp, &target) {
+        let _ = std::fs::remove_file(&target);
+        if std::fs::rename(&tmp, &target).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.to_string());
+        }
+    }
     Ok(target)
 }
 
@@ -298,7 +341,7 @@ struct McProfileResp {
 
 fn format_uuid_32(raw: &str) -> String {
     let clean = raw.replace('-', "");
-    if clean.len() == 32 {
+    if clean.len() == 32 && clean.is_ascii() {
         format!(
             "{}-{}-{}-{}-{}",
             &clean[0..8],
@@ -314,7 +357,7 @@ fn format_uuid_32(raw: &str) -> String {
 
 pub async fn start_msa_device_flow() -> Result<MsaDeviceCode, String> {
     let client_id = resolve_msa_client_id()?;
-    let client = Client::new();
+    let client = auth_client()?;
     let body = encode_form(&[
         ("client_id", &client_id),
         ("scope", "XboxLive.signin offline_access"),
@@ -329,11 +372,23 @@ pub async fn start_msa_device_flow() -> Result<MsaDeviceCode, String> {
         .map_err(|e| format!("Network error contacting Microsoft OAuth: {e}"))?;
 
     if !resp.status().is_success() {
+        let status = resp.status();
         let txt = resp.text().await.unwrap_or_default();
         if let Ok(err) = serde_json::from_str::<MsTokenErr>(&txt) {
-            return Err(err.error_description.unwrap_or(err.error));
+            let msg = err
+                .error_description
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    let e = err.error.trim();
+                    if e.is_empty() { None } else { Some(e) }
+                });
+            if let Some(m) = msg {
+                return Err(m.to_string());
+            }
         }
-        return Err(format!("Microsoft device code request failed: {txt}"));
+        return Err(format!("Microsoft device code request failed ({status}): {txt}"));
     }
 
     let raw: RawDeviceCodeResp = resp.json().await.map_err(|e| e.to_string())?;
@@ -353,8 +408,8 @@ pub async fn complete_msa_device_flow(
     cancel: Arc<AtomicBool>,
 ) -> Result<Account, String> {
     let client_id = resolve_msa_client_id()?;
-    let client = Client::new();
-    let mut poll_sec = interval_sec.max(2);
+    let client = auth_client()?;
+    let mut poll_sec = interval_sec.clamp(2, 60);
     let deadline = std::time::Instant::now()
         + std::time::Duration::from_secs(expires_in_sec.clamp(30, 900));
 
@@ -367,7 +422,7 @@ pub async fn complete_msa_device_flow(
         }
 
         // Sleep in short slices so user cancellation responds immediately.
-        let ticks = poll_sec * 4;
+        let ticks = poll_sec.saturating_mul(4);
         for _ in 0..ticks {
             if cancel.load(Ordering::Relaxed) {
                 return Err("cancelled".into());
@@ -406,7 +461,7 @@ pub async fn complete_msa_device_flow(
             match err.error.as_str() {
                 "authorization_pending" => continue,
                 "slow_down" => {
-                    poll_sec += 5;
+                    poll_sec = (poll_sec + 5).min(60);
                     continue;
                 }
                 "authorization_declined" => {
@@ -416,7 +471,18 @@ pub async fn complete_msa_device_flow(
                     return Err("Device code expired. Start sign-in again.".into());
                 }
                 _ => {
-                    return Err(err.error_description.unwrap_or(err.error));
+                    let msg = err
+                        .error_description
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            let e = err.error.trim();
+                            if e.is_empty() { None } else { Some(e) }
+                        });
+                    if let Some(m) = msg {
+                        return Err(m.to_string());
+                    }
                 }
             }
         }
@@ -480,14 +546,20 @@ async fn exchange_ms_token_for_mc_account(
         let status = xsts_resp.status();
         let body = xsts_resp.text().await.unwrap_or_default();
         if let Ok(xerr) = serde_json::from_str::<XstsErrResp>(&body) {
-            let msg = match xerr.xerr {
-                2148916233 => "This Microsoft account has no Xbox profile yet. Sign in once at xbox.com to create a Gamertag.",
-                2148916235 => "Xbox Live is not available in this account's region.",
-                2148916236 | 2148916237 => "Adult verification is required on xbox.com for this account.",
-                2148916238 => "Child accounts must be added to a Microsoft Family group by an adult.",
-                _ => xerr.message.as_deref().unwrap_or("XSTS authorization failed"),
+            let msg: String = match xerr.xerr {
+                2148916233 => "This Microsoft account has no Xbox profile yet. Sign in once at xbox.com to create a Gamertag.".to_string(),
+                2148916235 => "Xbox Live is not available in this account's region.".to_string(),
+                2148916236 | 2148916237 => "Adult verification is required on xbox.com for this account.".to_string(),
+                2148916238 => "Child accounts must be added to a Microsoft Family group by an adult.".to_string(),
+                code => xerr
+                    .message
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .unwrap_or_else(|| format!("XSTS authorization failed (XErr {code}, HTTP {status})")),
             };
-            return Err(msg.to_string());
+            return Err(msg);
         }
         return Err(format!("XSTS error ({status}): {body}"));
     }
@@ -562,7 +634,7 @@ pub async fn refresh_msa_account(acc: &Account) -> Result<Account, String> {
         .ok_or_else(|| "Microsoft session expired. Sign in to your Microsoft account again.".to_string())?;
 
     let client_id = resolve_msa_client_id()?;
-    let client = Client::new();
+    let client = auth_client()?;
     let body = encode_form(&[
         ("grant_type", "refresh_token"),
         ("client_id", &client_id),

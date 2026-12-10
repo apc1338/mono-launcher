@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Check, Copy, Download, ExternalLink, Loader2, Trash2, X } from "lucide-react";
 import type { Dict } from "../i18n";
 import { api } from "../lib/api";
@@ -285,14 +285,20 @@ export function AccountsModal({
   const [copiedCode, setCopiedCode] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const msaFlowIdRef = useRef(0);
+  const mountedRef = useRef(true);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
+      msaFlowIdRef.current++;
       api.cancelMicrosoftLogin().catch(() => {});
     };
   }, []);
 
   const cancelMsaFlow = () => {
+    msaFlowIdRef.current++;
     api.cancelMicrosoftLogin().catch(() => {});
     setDeviceCode(null);
     setBusy(false);
@@ -318,35 +324,47 @@ export function AccountsModal({
   };
 
   const handleStartMicrosoft = async () => {
+    const flowId = ++msaFlowIdRef.current;
     setError(null);
     setBusy(true);
     try {
       const dc = await api.startMicrosoftLogin();
+      if (!mountedRef.current || msaFlowIdRef.current !== flowId) return;
       setDeviceCode(dc);
       try {
         await navigator.clipboard.writeText(dc.userCode);
-        setCopiedCode(true);
-        setTimeout(() => setCopiedCode(false), 1800);
+        if (mountedRef.current && msaFlowIdRef.current === flowId) {
+          setCopiedCode(true);
+          setTimeout(() => {
+            if (mountedRef.current) setCopiedCode(false);
+          }, 1800);
+        }
       } catch {
         // clipboard may be unavailable
       }
+      if (!mountedRef.current || msaFlowIdRef.current !== flowId) return;
       await api.openExternalUrl(dc.verificationUri);
+      if (!mountedRef.current || msaFlowIdRef.current !== flowId) return;
 
       const updated = await api.completeMicrosoftLogin({
         deviceCode: dc.deviceCode,
         interval: dc.interval,
         expiresIn: dc.expiresIn,
       });
+      if (!mountedRef.current || msaFlowIdRef.current !== flowId) return;
       onUpdated(updated);
       setDeviceCode(null);
     } catch (err) {
+      if (!mountedRef.current || msaFlowIdRef.current !== flowId) return;
       const msg = String(err);
       if (msg !== "cancelled" && !msg.endsWith("cancelled")) {
         setError(msg);
       }
       setDeviceCode(null);
     } finally {
-      setBusy(false);
+      if (mountedRef.current && msaFlowIdRef.current === flowId) {
+        setBusy(false);
+      }
     }
   };
 

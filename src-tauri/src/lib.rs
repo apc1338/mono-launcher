@@ -26,7 +26,9 @@ use uuid::Uuid;
 
 struct AppState {
     running: RunningMap,
-    msa_cancel: Arc<AtomicBool>,
+    /// Per-attempt cancellation token for Microsoft OAuth device polling.
+    /// Replacing the token atomically cancels any previous in-flight poller.
+    msa_cancel: Mutex<Arc<AtomicBool>>,
 }
 
 #[tauri::command]
@@ -100,7 +102,10 @@ async fn add_elyby_account(username: String, password: String) -> Result<Account
 
 #[tauri::command]
 async fn start_microsoft_login(state: State<'_, AppState>) -> Result<MsaDeviceCode, String> {
-    state.msa_cancel.store(false, Ordering::Relaxed);
+    if let Ok(mut guard) = state.msa_cancel.lock() {
+        guard.store(true, Ordering::Relaxed);
+        *guard = Arc::new(AtomicBool::new(false));
+    }
     auth::start_msa_device_flow().await
 }
 
@@ -111,12 +116,18 @@ async fn complete_microsoft_login(
     interval: u64,
     expires_in: u64,
 ) -> Result<AccountsStore, String> {
-    state.msa_cancel.store(false, Ordering::Relaxed);
+    let token = {
+        let guard = state.msa_cancel.lock().map_err(|_| "Lock error")?;
+        if guard.load(Ordering::Relaxed) {
+            return Err("cancelled".into());
+        }
+        guard.clone()
+    };
     let acc = auth::complete_msa_device_flow(
         &device_code,
         interval,
         expires_in,
-        state.msa_cancel.clone(),
+        token,
     )
     .await?;
 
@@ -140,7 +151,9 @@ async fn complete_microsoft_login(
 
 #[tauri::command]
 fn cancel_microsoft_login(state: State<'_, AppState>) {
-    state.msa_cancel.store(true, Ordering::Relaxed);
+    if let Ok(guard) = state.msa_cancel.lock() {
+        guard.store(true, Ordering::Relaxed);
+    }
 }
 
 #[tauri::command]
@@ -246,7 +259,12 @@ fn inspect_custom_loader(path: String) -> Result<String, String> {
 }
 
 #[tauri::command]
-fn delete_instance(instance_id: String) -> Result<(), String> {
+fn delete_instance(state: State<'_, AppState>, instance_id: String) -> Result<(), String> {
+    if let Ok(map) = state.running.lock() {
+        if map.contains_key(&instance_id) {
+            return Err("Stop the running instance before deleting it".into());
+        }
+    }
     storage::delete_instance_dir(&instance_id)
 }
 
@@ -310,6 +328,7 @@ fn delete_content(instance_id: String, kind: String, filename: String) -> Result
 
 #[tauri::command]
 fn open_content_file(instance_id: String, kind: String, filename: String) -> Result<(), String> {
+    storage::safe_single_component(&filename)?;
     let dir = storage::instance_game_dir(&instance_id).join(storage::content_subfolder(&kind));
     let path = dir.join(&filename);
     #[cfg(windows)]
@@ -946,7 +965,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .manage(AppState {
             running: Arc::new(Mutex::new(HashMap::new())),
-            msa_cancel: Arc::new(AtomicBool::new(false)),
+            msa_cancel: Mutex::new(Arc::new(AtomicBool::new(false))),
         })
         .invoke_handler(tauri::generate_handler![
             get_settings,

@@ -165,7 +165,10 @@ pub fn save_pending(instance_id: &str, list: &[PendingDownload]) -> Result<(), S
 
 /// Top-level folders whose files belong to the pack and must be cleaned on version change.
 pub fn is_content_path(rel: &str) -> bool {
-    let first = rel.split(['/', '\\']).next().unwrap_or("");
+    let first = rel
+        .split(['/', '\\'])
+        .find(|s| !s.is_empty() && *s != ".")
+        .unwrap_or("");
     matches!(first, "mods" | "resourcepacks" | "shaderpacks")
 }
 
@@ -177,9 +180,17 @@ pub fn target_dir_for_class(class_id: Option<u32>) -> &'static str {
     }
 }
 
-/// Creates a fresh instance, or — when `target` is set — reuses an existing one for a
-/// pack version switch: removes files of the previous pack version and updates the
-/// game/loader versions while keeping the user's own mods and settings.
+/// Prepared instance target for a modpack install or version switch.
+/// For updates (`is_update == true`), old pack files and `instance.json` are NOT mutated
+/// until `commit_instance_update` is called after downloads succeed, avoiding broken state on failure.
+pub struct PreparedPackInstance {
+    pub instance: Instance,
+    pub is_update: bool,
+    pub old_files: Vec<String>,
+}
+
+/// Creates a fresh instance, or — when `target` is set — prepares an update plan for an existing
+/// instance without deleting old files or saving new versions until downloads succeed.
 pub fn prepare_instance(
     target: Option<&str>,
     name: &str,
@@ -187,29 +198,24 @@ pub fn prepare_instance(
     loader: LoaderType,
     loader_version: Option<String>,
     icon_url: Option<String>,
-) -> Result<Instance, String> {
+) -> Result<PreparedPackInstance, String> {
     if let Some(id) = target {
         let mut inst = storage::load_instances()
             .into_iter()
             .find(|i| i.id == id)
             .ok_or_else(|| "Instance not found".to_string())?;
-        if let Some(old) = load_record(id) {
-            let game_dir = storage::instance_game_dir(id);
-            for rel in &old.files {
-                let p = game_dir.join(rel);
-                let _ = fs::remove_file(&p);
-                let _ = fs::remove_file(PathBuf::from(format!("{}.disabled", p.to_string_lossy())));
-            }
-        }
-        save_pending(id, &[])?;
+        let old_files = load_record(id).map(|r| r.files).unwrap_or_default();
         inst.mc_version = mc_version;
         inst.loader = loader;
         inst.loader_version = loader_version;
         if inst.icon_url.is_none() && icon_url.is_some() {
             inst.icon_url = icon_url;
         }
-        storage::save_instance(&inst)?;
-        return Ok(inst);
+        return Ok(PreparedPackInstance {
+            instance: inst,
+            is_update: true,
+            old_files,
+        });
     }
 
     let settings = storage::load_settings();
@@ -235,7 +241,49 @@ pub fn prepare_instance(
         edition: "java".to_string(),
     };
     storage::save_instance(&inst)?;
-    Ok(inst)
+    Ok(PreparedPackInstance {
+        instance: inst,
+        is_update: false,
+        old_files: Vec::new(),
+    })
+}
+
+/// Commits an instance update after all pack downloads and overrides have succeeded:
+/// removes files from the previous pack version that are no longer present in `new_files`,
+/// clears stale pending downloads, and writes the updated `instance.json`.
+pub fn commit_instance_update(
+    prepared: &PreparedPackInstance,
+    new_files: &[String],
+) -> Result<(), String> {
+    if !prepared.is_update {
+        return Ok(());
+    }
+    let keep: std::collections::HashSet<String> = new_files
+        .iter()
+        .map(|f| f.replace('\\', "/").to_ascii_lowercase())
+        .collect();
+    let game_dir = storage::instance_game_dir(&prepared.instance.id);
+    for rel in &prepared.old_files {
+        let norm = rel.replace('\\', "/").to_ascii_lowercase();
+        if keep.contains(&norm) {
+            continue;
+        }
+        if let Ok(safe_rel) = storage::safe_rel_path(rel) {
+            let p = game_dir.join(&safe_rel);
+            let _ = fs::remove_file(&p);
+            let _ = fs::remove_file(PathBuf::from(format!("{}.disabled", p.to_string_lossy())));
+        }
+    }
+    save_pending(&prepared.instance.id, &[])?;
+    storage::save_instance(&prepared.instance)?;
+    Ok(())
+}
+
+/// Cleans up a freshly created instance directory if pack installation failed before completion.
+pub fn rollback_failed_install(prepared: &PreparedPackInstance) {
+    if !prepared.is_update {
+        let _ = storage::delete_instance_dir(&prepared.instance.id);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -268,7 +316,7 @@ pub async fn download_verified(
     if dest.is_file() {
         let ok = match sha1 {
             Some(h) => sha1_hex(dest).map(|d| d.eq_ignore_ascii_case(h)).unwrap_or(false),
-            None => size == 0 || fs::metadata(dest).map(|m| m.len() == size).unwrap_or(false),
+            None => size > 0 && fs::metadata(dest).map(|m| m.len() == size).unwrap_or(false),
         };
         if ok {
             return Ok(());
@@ -308,9 +356,25 @@ pub async fn download_verified(
                 continue;
             }
         }
-        let tmp = dest.with_extension("part");
-        fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
-        fs::rename(&tmp, dest).map_err(|e| e.to_string())?;
+        let tmp_name = format!(
+            ".{}.{}.part",
+            dest.file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "pack".to_string()),
+            Uuid::new_v4()
+        );
+        let tmp = dest.with_file_name(tmp_name);
+        fs::write(&tmp, &bytes).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            e.to_string()
+        })?;
+        if let Err(e) = fs::rename(&tmp, dest) {
+            let _ = fs::remove_file(dest);
+            if fs::rename(&tmp, dest).is_err() {
+                let _ = fs::remove_file(&tmp);
+                return Err(e.to_string());
+            }
+        }
         return Ok(());
     }
     let name = dest.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
@@ -352,7 +416,8 @@ pub async fn download_archive(
     Ok(())
 }
 
-/// Extracts `<prefix>/...` entries of a pack archive into the game dir.
+/// Extracts `<prefix>/...` entries of a pack archive into the game dir in prefix priority order
+/// (e.g. `overrides` first, then `client-overrides` so client overrides win regardless of ZIP order).
 /// Returns relative paths of extracted content files (mods/resourcepacks/shaderpacks).
 pub fn extract_overrides(
     archive_path: &Path,
@@ -362,37 +427,50 @@ pub fn extract_overrides(
 ) -> Result<Vec<String>, String> {
     let file = fs::File::open(archive_path).map_err(|e| e.to_string())?;
     let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("Invalid archive: {e}"))?;
+    let clean_prefixes: Vec<String> = prefixes
+        .iter()
+        .map(|p| p.trim().replace('\\', "/").trim_matches('/').to_string())
+        .filter(|p| !p.is_empty())
+        .map(|p| format!("{p}/"))
+        .collect();
+    if clean_prefixes.is_empty() {
+        return Ok(Vec::new());
+    }
+
     let total = archive.len() as u64;
     let mut content = Vec::new();
+    let mut seen_content = std::collections::HashSet::new();
     progress.emit("overrides", 0, total, "");
 
-    for i in 0..archive.len() {
-        let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
-        let name = entry.name().replace('\\', "/");
-        let Some(rel) = prefixes.iter().find_map(|p| {
-            let p = format!("{}/", p.trim_end_matches('/'));
-            name.strip_prefix(&p).map(|s| s.to_string())
-        }) else {
-            continue;
-        };
-        if rel.is_empty() || rel.contains("..") || rel.starts_with('/') {
-            continue;
-        }
-        let out_path = game_dir.join(&rel);
-        if entry.is_dir() {
-            fs::create_dir_all(&out_path).map_err(|e| e.to_string())?;
-            continue;
-        }
-        if let Some(parent) = out_path.parent() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        let mut out = fs::File::create(&out_path).map_err(|e| e.to_string())?;
-        std::io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
-        if is_content_path(&rel) {
-            content.push(rel);
-        }
-        if i % 20 == 0 {
-            progress.emit("overrides", i as u64, total, "");
+    let mut processed: u64 = 0;
+    for prefix in &clean_prefixes {
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
+            let name = entry.name().replace('\\', "/");
+            let Some(rel_raw) = name.strip_prefix(prefix) else {
+                continue;
+            };
+            let Ok(safe_rel) = storage::safe_rel_path(rel_raw) else {
+                continue;
+            };
+            let out_path = game_dir.join(&safe_rel);
+            if entry.is_dir() {
+                fs::create_dir_all(&out_path).map_err(|e| e.to_string())?;
+                continue;
+            }
+            if let Some(parent) = out_path.parent() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            let mut out = fs::File::create(&out_path).map_err(|e| e.to_string())?;
+            std::io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
+            let rel_norm = safe_rel.to_string_lossy().replace('\\', "/");
+            if is_content_path(&rel_norm) && seen_content.insert(rel_norm.clone()) {
+                content.push(rel_norm);
+            }
+            processed += 1;
+            if processed % 20 == 0 {
+                progress.emit("overrides", processed.min(total), total, "");
+            }
         }
     }
     progress.emit("overrides", total, total, "");
@@ -400,16 +478,7 @@ pub fn extract_overrides(
 }
 
 pub fn save_meta_bulk(instance_id: &str, entries: Vec<(String, ContentMetaEntry)>) {
-    if entries.is_empty() {
-        return;
-    }
-    let mut map = storage::load_content_meta(instance_id);
-    for (filename, entry) in entries {
-        map.insert(filename.trim_end_matches(".disabled").to_string(), entry);
-    }
-    if let Ok(json) = serde_json::to_string_pretty(&map) {
-        let _ = fs::write(storage::instance_dir(instance_id).join("content-meta.json"), json);
-    }
+    storage::save_content_meta_bulk(instance_id, entries);
 }
 
 // ---------------------------------------------------------------------------
@@ -442,7 +511,11 @@ pub fn resolve_pending(instance_id: &str, extra_paths: &[String]) -> Result<Vec<
         return Ok(pending);
     }
 
-    let mut candidates: Vec<PathBuf> = extra_paths.iter().map(PathBuf::from).collect();
+    let mut candidates: Vec<PathBuf> = extra_paths
+        .iter()
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+        .collect();
     if let Some(dl) = dirs::download_dir() {
         if let Ok(entries) = fs::read_dir(dl) {
             candidates.extend(entries.flatten().map(|e| e.path()).filter(|p| p.is_file()));
@@ -452,6 +525,7 @@ pub fn resolve_pending(instance_id: &str, extra_paths: &[String]) -> Result<Vec<
     let game_dir = storage::instance_game_dir(instance_id);
     let mut record = load_record(instance_id);
     let mut remaining = Vec::new();
+    let mut resolved_metas: Vec<(String, ContentMetaEntry)> = Vec::new();
 
     for p in pending {
         let found = candidates.iter().find(|c| {
@@ -464,10 +538,9 @@ pub fn resolve_pending(instance_id: &str, extra_paths: &[String]) -> Result<Vec<
                 return false;
             }
             if p.size > 0 {
-                if let Ok(m) = fs::metadata(c) {
-                    if m.len() != p.size {
-                        return false;
-                    }
+                match fs::metadata(c) {
+                    Ok(m) if m.len() == p.size => {}
+                    _ => return false,
                 }
             }
             match &p.sha1 {
@@ -478,8 +551,13 @@ pub fn resolve_pending(instance_id: &str, extra_paths: &[String]) -> Result<Vec<
 
         match found {
             Some(src) => {
+                if storage::safe_single_component(&p.target_dir).is_err()
+                    || storage::safe_single_component(&p.file_name).is_err()
+                {
+                    continue;
+                }
                 let rel = format!("{}/{}", p.target_dir, p.file_name);
-                let dest = game_dir.join(&rel);
+                let dest = game_dir.join(&p.target_dir).join(&p.file_name);
                 if let Some(parent) = dest.parent() {
                     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
                 }
@@ -489,14 +567,78 @@ pub fn resolve_pending(instance_id: &str, extra_paths: &[String]) -> Result<Vec<
                         r.files.push(rel);
                     }
                 }
+                resolved_metas.push((
+                    p.file_name.clone(),
+                    ContentMetaEntry {
+                        display_name: p.display_name.clone(),
+                        version: None,
+                        icon_url: None,
+                        website_url: Some(p.page_url.clone()),
+                        source: Some("curseforge".into()),
+                        project_id: Some(p.project_id.clone()),
+                    },
+                ));
             }
             None => remaining.push(p),
         }
     }
 
+    save_meta_bulk(instance_id, resolved_metas);
     if let Some(r) = &record {
         save_record(instance_id, r)?;
     }
     save_pending(instance_id, &remaining)?;
     Ok(remaining)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn is_content_path_handles_dot_slash_prefix() {
+        assert!(is_content_path("mods/sodium.jar"));
+        assert!(is_content_path("./mods/sodium.jar"));
+        assert!(is_content_path("resourcepacks\\pack.zip"));
+        assert!(is_content_path("shaderpacks/iris.zip"));
+        assert!(!is_content_path("config/sodium.json"));
+    }
+
+    #[test]
+    fn extract_overrides_respects_prefix_order_and_blocks_zip_slip() {
+        let base = std::env::temp_dir().join(format!("mono-packs-test-{}", Uuid::new_v4()));
+        fs::create_dir_all(&base).unwrap();
+        let zip_path = base.join("pack.mrpack");
+        let game_dir = base.join("game");
+        fs::create_dir_all(&game_dir).unwrap();
+
+        // Write `client-overrides` BEFORE `overrides` in ZIP (alphabetical order) + Zip-Slip entries
+        {
+            let file = fs::File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("client-overrides/config/test.txt", opts).unwrap();
+            zw.write_all(b"from-client").unwrap();
+            zw.start_file("overrides/config/test.txt", opts).unwrap();
+            zw.write_all(b"from-base").unwrap();
+            zw.start_file("overrides/C:/evil.txt", opts).unwrap();
+            zw.write_all(b"pwned").unwrap();
+            zw.start_file("overrides/../escape.txt", opts).unwrap();
+            zw.write_all(b"pwned").unwrap();
+            zw.finish().unwrap();
+        }
+
+        let progress = Progress::new(None, None, "test");
+        let prefixes = vec!["overrides".to_string(), "client-overrides".to_string()];
+        extract_overrides(&zip_path, &prefixes, &game_dir, &progress).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(game_dir.join("config/test.txt")).unwrap(),
+            "from-client"
+        );
+        assert!(!base.join("escape.txt").exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

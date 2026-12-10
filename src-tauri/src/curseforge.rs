@@ -299,6 +299,92 @@ fn is_cf_file_compatible(
     true
 }
 
+#[derive(Deserialize)]
+struct CfFileSingleResp {
+    data: CfFile,
+}
+
+fn map_cf_file_to_catalog_version(
+    f: CfFile,
+    project_type: &str,
+    mc_version: Option<&str>,
+    loader: Option<&str>,
+) -> CatalogVersion {
+    let (game_versions, loaders) = parse_cf_loaders_and_versions(&f.game_versions);
+    let compatible =
+        is_cf_file_compatible(&game_versions, &loaders, project_type, mc_version, loader);
+    let version_type = match f.release_type {
+        1 => "release",
+        2 => "beta",
+        _ => "alpha",
+    }
+    .to_string();
+    let deps = f
+        .dependencies
+        .into_iter()
+        .filter_map(|d| {
+            let dtype = match d.relation_type {
+                3 => "required",
+                2 => "optional",
+                5 => "incompatible",
+                _ => return None,
+            };
+            Some(CatalogVersionDependency {
+                project_id: d.mod_id.to_string(),
+                dependency_type: dtype.to_string(),
+            })
+        })
+        .collect();
+
+    CatalogVersion {
+        id: f.id.to_string(),
+        name: f.display_name.clone(),
+        version_number: f
+            .file_name
+            .trim_end_matches(".jar")
+            .trim_end_matches(".zip")
+            .to_string(),
+        version_type,
+        date_published: f.file_date,
+        game_versions,
+        loaders,
+        compatible,
+        filename: f.file_name,
+        download_url: f.download_url.unwrap_or_default(),
+        file_size: f.file_length,
+        dependencies: deps,
+    }
+}
+
+async fn fetch_single_cf_version(
+    api_key: &str,
+    client: &Client,
+    project_id: &str,
+    file_id: &str,
+    project_type: &str,
+    mc_version: Option<&str>,
+    loader: Option<&str>,
+) -> Result<CatalogVersion, String> {
+    let url = format!("https://api.curseforge.com/v1/mods/{project_id}/files/{file_id}");
+    let resp = client
+        .get(&url)
+        .header("x-api-key", api_key)
+        .header("Accept", "application/json")
+        .send()
+        .await
+        .map_err(|e| format!("CurseForge file error: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("CurseForge API error: {}", resp.status()));
+    }
+    let raw: CfFileSingleResp = resp.json().await.map_err(|e| e.to_string())?;
+    Ok(map_cf_file_to_catalog_version(
+        raw.data,
+        project_type,
+        mc_version,
+        loader,
+    ))
+}
+
 pub async fn get_project_versions(
     project_id: &str,
     project_type: &str,
@@ -309,11 +395,28 @@ pub async fn get_project_versions(
     let client = cf_client()?;
 
     let url = format!("https://api.curseforge.com/v1/mods/{project_id}/files");
+    let mut query: Vec<(&str, String)> = vec![("pageSize", "50".to_string())];
+    let mut has_filters = false;
+    if let Some(mc) = mc_version {
+        if !mc.is_empty() {
+            query.push(("gameVersion", mc.to_string()));
+            has_filters = true;
+        }
+    }
+    if project_type == "mod" {
+        if let Some(l) = loader {
+            if let Some(lid) = loader_type_id(l) {
+                query.push(("modLoaderType", lid.to_string()));
+                has_filters = true;
+            }
+        }
+    }
+
     let resp = client
         .get(&url)
         .header("x-api-key", &api_key)
         .header("Accept", "application/json")
-        .query(&[("pageSize", "50")])
+        .query(&query)
         .send()
         .await
         .map_err(|e| format!("CurseForge files error: {e}"))?;
@@ -322,60 +425,32 @@ pub async fn get_project_versions(
         return Err(format!("CurseForge API error: {}", resp.status()));
     }
 
-    let raw: CfFilesResp = resp.json().await.map_err(|e| e.to_string())?;
+    let mut raw: CfFilesResp = resp.json().await.map_err(|e| e.to_string())?;
+    if raw.data.is_empty() && has_filters {
+        if let Ok(fallback) = client
+            .get(&url)
+            .header("x-api-key", &api_key)
+            .header("Accept", "application/json")
+            .query(&[("pageSize", "50")])
+            .send()
+            .await
+        {
+            if fallback.status().is_success() {
+                if let Ok(parsed) = fallback.json::<CfFilesResp>().await {
+                    raw = parsed;
+                }
+            }
+        }
+    }
+
     let mut result: Vec<CatalogVersion> = raw
         .data
         .into_iter()
-        .map(|f| {
-            let (game_versions, loaders) = parse_cf_loaders_and_versions(&f.game_versions);
-            let compatible =
-                is_cf_file_compatible(&game_versions, &loaders, project_type, mc_version, loader);
-            let version_type = match f.release_type {
-                1 => "release",
-                2 => "beta",
-                _ => "alpha",
-            }
-            .to_string();
-            let deps = f
-                .dependencies
-                .into_iter()
-                .filter_map(|d| {
-                    let dtype = match d.relation_type {
-                        3 => "required",
-                        2 => "optional",
-                        5 => "incompatible",
-                        _ => return None,
-                    };
-                    Some(CatalogVersionDependency {
-                        project_id: d.mod_id.to_string(),
-                        dependency_type: dtype.to_string(),
-                    })
-                })
-                .collect();
-
-            CatalogVersion {
-                id: f.id.to_string(),
-                name: f.display_name.clone(),
-                version_number: f
-                    .file_name
-                    .trim_end_matches(".jar")
-                    .trim_end_matches(".zip")
-                    .to_string(),
-                version_type,
-                date_published: f.file_date,
-                game_versions,
-                loaders,
-                compatible,
-                filename: f.file_name,
-                download_url: f.download_url.unwrap_or_default(),
-                file_size: f.file_length,
-                dependencies: deps,
-            }
-        })
+        .map(|f| map_cf_file_to_catalog_version(f, project_type, mc_version, loader))
         .collect();
 
     // Sort compatible first, keeping newest order within each group
-    result.sort_by(|a, b| b.compatible.cmp(&a.compatible));
+    result.sort_by_key(|a| std::cmp::Reverse(a.compatible));
     Ok(result)
 }
 
@@ -411,6 +486,30 @@ pub async fn install_project_version(
     loader: Option<&str>,
     install_deps: bool,
 ) -> Result<InstallResult, String> {
+    install_project_version_with_overwrite(
+        instance_id,
+        project_id,
+        version_id,
+        project_type,
+        mc_version,
+        loader,
+        install_deps,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn install_project_version_with_overwrite(
+    instance_id: &str,
+    project_id: &str,
+    version_id: Option<&str>,
+    project_type: &str,
+    mc_version: &str,
+    loader: Option<&str>,
+    install_deps: bool,
+    force_overwrite: bool,
+) -> Result<InstallResult, String> {
     let mut visited = HashSet::new();
     let mut installed_deps = Vec::new();
     let filename = install_recursive(
@@ -421,6 +520,7 @@ pub async fn install_project_version(
         mc_version,
         loader,
         install_deps,
+        force_overwrite,
         &mut visited,
         &mut installed_deps,
         true,
@@ -442,6 +542,7 @@ fn install_recursive<'a>(
     mc_version: &'a str,
     loader: Option<&'a str>,
     install_deps: bool,
+    force_overwrite: bool,
     visited: &'a mut HashSet<String>,
     installed_deps: &'a mut Vec<String>,
     is_root: bool,
@@ -468,20 +569,25 @@ fn install_recursive<'a>(
             project_type.to_string()
         };
 
-        let versions = get_project_versions(
-            project_id,
-            &effective_type,
-            Some(mc_version),
-            loader,
-        )
-        .await?;
-
         let chosen = if let Some(vid) = version_id {
-            versions
-                .into_iter()
-                .find(|v| v.id == vid)
-                .ok_or_else(|| "Selected CurseForge version not found".to_string())?
+            fetch_single_cf_version(
+                &api_key,
+                &client,
+                project_id,
+                vid,
+                &effective_type,
+                Some(mc_version),
+                loader,
+            )
+            .await?
         } else {
+            let versions = get_project_versions(
+                project_id,
+                &effective_type,
+                Some(mc_version),
+                loader,
+            )
+            .await?;
             versions
                 .into_iter()
                 .find(|v| v.compatible && !v.download_url.is_empty())
@@ -498,6 +604,7 @@ fn install_recursive<'a>(
             );
         }
 
+        storage::safe_single_component(&chosen.filename)?;
         let sub = match effective_type.as_str() {
             "resourcepack" => "resourcepacks",
             "shader" => "shaderpacks",
@@ -507,18 +614,42 @@ fn install_recursive<'a>(
         fs::create_dir_all(&dest_dir).map_err(|e| e.to_string())?;
         let dest_path = dest_dir.join(&chosen.filename);
 
-        if !dest_path.exists() {
-            let bytes = client
+        if force_overwrite || !dest_path.exists() {
+            let resp = client
                 .get(&chosen.download_url)
                 .header("x-api-key", &api_key)
                 .send()
                 .await
-                .map_err(|e| e.to_string())?
-                .bytes()
-                .await
                 .map_err(|e| e.to_string())?;
-            fs::write(&dest_path, &bytes).map_err(|e| e.to_string())?;
+            if !resp.status().is_success() {
+                return Err(format!(
+                    "Failed downloading {}: HTTP {}",
+                    chosen.filename,
+                    resp.status()
+                ));
+            }
+            let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+            let tmp = dest_dir.join(format!(".{}.{}.part", chosen.filename, uuid::Uuid::new_v4()));
+            fs::write(&tmp, &bytes).map_err(|e| {
+                let _ = fs::remove_file(&tmp);
+                e.to_string()
+            })?;
+            if let Err(e) = fs::rename(&tmp, &dest_path) {
+                let _ = fs::remove_file(&dest_path);
+                if fs::rename(&tmp, &dest_path).is_err() {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(e.to_string());
+                }
+            }
         }
+
+        storage::remove_older_project_files(
+            instance_id,
+            sub,
+            "curseforge",
+            project_id,
+            &chosen.filename,
+        );
 
         let display_name = meta
             .as_ref()
@@ -561,6 +692,7 @@ fn install_recursive<'a>(
                         mc_version,
                         loader,
                         true,
+                        false,
                         visited,
                         installed_deps,
                         false,
@@ -916,7 +1048,7 @@ async fn install_cf_archive(
     if !name.is_empty() {
         progress.set_title(&name);
     }
-    let inst = packs::prepare_instance(
+    let prepared = packs::prepare_instance(
         target_instance_id,
         &name,
         manifest.minecraft.version.clone(),
@@ -924,111 +1056,160 @@ async fn install_cf_archive(
         loader_version,
         record_seed.as_ref().and_then(|r| r.icon_url.clone()),
     )?;
+    let inst = prepared.instance.clone();
     progress.set_instance(&inst.id);
     let game_dir = storage::instance_game_dir(&inst.id);
 
-    progress.emit("prepare", 0, 0, "");
-    let wanted: Vec<&CfManifestFile> = manifest.files.iter().filter(|f| f.required).collect();
-    let file_ids: Vec<u64> = wanted.iter().map(|f| f.file_id).collect();
-    let mut mod_ids: Vec<u64> = wanted.iter().map(|f| f.project_id).collect();
-    mod_ids.sort_unstable();
-    mod_ids.dedup();
-    let files = if file_ids.is_empty() {
-        Vec::new()
-    } else {
-        fetch_files_bulk(&client, &api_key, &file_ids).await?
-    };
-    let mods: HashMap<u64, CfModLite> = if mod_ids.is_empty() {
-        HashMap::new()
-    } else {
-        fetch_mods_bulk(&client, &api_key, &mod_ids)
-            .await?
-            .into_iter()
-            .map(|m| (m.id, m))
-            .collect()
-    };
+    let install_res = (async {
+        progress.emit("prepare", 0, 0, "");
+        let wanted: Vec<&CfManifestFile> = manifest.files.iter().filter(|f| f.required).collect();
+        let mut file_ids: Vec<u64> = wanted.iter().map(|f| f.file_id).collect();
+        file_ids.sort_unstable();
+        file_ids.dedup();
+        let mut mod_ids: Vec<u64> = wanted.iter().map(|f| f.project_id).collect();
+        mod_ids.sort_unstable();
+        mod_ids.dedup();
+        let files = if file_ids.is_empty() {
+            Vec::new()
+        } else {
+            fetch_files_bulk(&client, &api_key, &file_ids).await?
+        };
+        let mods: HashMap<u64, CfModLite> = if mod_ids.is_empty() {
+            HashMap::new()
+        } else {
+            fetch_mods_bulk(&client, &api_key, &mod_ids)
+                .await?
+                .into_iter()
+                .map(|m| (m.id, m))
+                .collect()
+        };
 
-    let mut downloads = Vec::new();
-    let mut pending: Vec<PendingDownload> = Vec::new();
-    for f in files {
-        let m = mods.get(&f.mod_id);
-        let dir = packs::target_dir_for_class(m.and_then(|m| m.class_id));
-        match &f.download_url {
-            Some(url) if !url.is_empty() => downloads.push((f.clone(), url.clone(), dir, m.cloned())),
-            _ => pending.push(PendingDownload {
-                project_id: f.mod_id.to_string(),
-                file_id: f.id.to_string(),
-                file_name: f.file_name.clone(),
-                display_name: m.map(|m| m.name.clone()).unwrap_or_else(|| f.display_name.clone()),
-                page_url: m
-                    .map(|m| format!("{}/download/{}", m.website(), f.id))
-                    .unwrap_or_else(|| format!("https://www.curseforge.com/projects/{}", f.mod_id)),
-                target_dir: dir.to_string(),
-                sha1: f.sha1(),
-                size: f.file_length,
-            }),
-        }
-    }
-
-    let total = downloads.len() as u64;
-    let done = Arc::new(AtomicU64::new(0));
-    let max_dl = storage::load_settings().max_concurrent_downloads.clamp(2, 32) as usize;
-    let sem = Arc::new(tokio::sync::Semaphore::new(max_dl));
-    progress.emit("files", 0, total, "");
-    let mut handles = Vec::new();
-    for (f, url, dir, m) in downloads {
-        let client = client.clone();
-        let sem = sem.clone();
-        let done = done.clone();
-        let progress = progress.clone();
-        let dest = game_dir.join(dir).join(&f.file_name);
-        handles.push(tokio::spawn(async move {
-            let _permit = sem.acquire().await.map_err(|e| e.to_string())?;
-            packs::download_verified(&client, &url, &dest, f.sha1().as_deref(), f.file_length).await?;
-            let n = done.fetch_add(1, Ordering::Relaxed) + 1;
-            progress.emit("files", n, total, &f.file_name);
-            let meta = crate::models::ContentMetaEntry {
-                display_name: m.as_ref().map(|m| m.name.clone()).unwrap_or_else(|| f.display_name.clone()),
-                version: Some(f.display_name.clone()),
-                icon_url: m.as_ref().and_then(|m| m.icon()),
-                website_url: m.as_ref().map(|m| m.website()),
-                source: Some("curseforge".into()),
-                project_id: Some(f.mod_id.to_string()),
-            };
-            Ok::<_, String>((format!("{dir}/{}", f.file_name), f.file_name.clone(), meta))
-        }));
-    }
-    let mut record_files = Vec::new();
-    let mut metas = Vec::new();
-    let mut errors = Vec::new();
-    for h in handles {
-        match h.await.map_err(|e| e.to_string())? {
-            Ok((rel, fname, meta)) => {
-                record_files.push(rel);
-                metas.push((fname, meta));
+        let mut downloads = Vec::new();
+        let mut pending: Vec<PendingDownload> = Vec::new();
+        let mut returned_file_ids: HashSet<u64> = HashSet::new();
+        for f in files {
+            returned_file_ids.insert(f.id);
+            if storage::safe_single_component(&f.file_name).is_err() {
+                continue;
             }
-            Err(e) => errors.push(e),
+            let m = mods.get(&f.mod_id);
+            let dir = packs::target_dir_for_class(m.and_then(|m| m.class_id));
+            match &f.download_url {
+                Some(url) if !url.is_empty() => downloads.push((f.clone(), url.clone(), dir, m.cloned())),
+                _ => pending.push(PendingDownload {
+                    project_id: f.mod_id.to_string(),
+                    file_id: f.id.to_string(),
+                    file_name: f.file_name.clone(),
+                    display_name: m.map(|m| m.name.clone()).unwrap_or_else(|| f.display_name.clone()),
+                    page_url: m
+                        .map(|m| format!("{}/download/{}", m.website(), f.id))
+                        .unwrap_or_else(|| format!("https://www.curseforge.com/projects/{}", f.mod_id)),
+                    target_dir: dir.to_string(),
+                    sha1: f.sha1(),
+                    size: f.file_length,
+                }),
+            }
         }
-    }
-    if !errors.is_empty() {
-        return Err(format!(
-            "{} file(s) failed to download. First error: {}",
-            errors.len(),
-            errors[0]
-        ));
-    }
-    packs::save_meta_bulk(&inst.id, metas);
+        let mut missing_seen = HashSet::new();
+        for w in &wanted {
+            if !returned_file_ids.contains(&w.file_id) && missing_seen.insert(w.file_id) {
+                let m = mods.get(&w.project_id);
+                let dir = packs::target_dir_for_class(m.and_then(|m| m.class_id));
+                pending.push(PendingDownload {
+                    project_id: w.project_id.to_string(),
+                    file_id: w.file_id.to_string(),
+                    file_name: format!("file-{}.jar", w.file_id),
+                    display_name: m
+                        .map(|m| m.name.clone())
+                        .unwrap_or_else(|| format!("CurseForge project #{}", w.project_id)),
+                    page_url: m
+                        .map(|m| format!("{}/download/{}", m.website(), w.file_id))
+                        .unwrap_or_else(|| format!("https://www.curseforge.com/projects/{}", w.project_id)),
+                    target_dir: dir.to_string(),
+                    sha1: None,
+                    size: 0,
+                });
+            }
+        }
 
-    let overrides = manifest.overrides.clone().unwrap_or_else(|| "overrides".to_string());
-    record_files.extend(packs::extract_overrides(archive_path, &[overrides], &game_dir, &progress)?);
+        let total = downloads.len() as u64;
+        let done = Arc::new(AtomicU64::new(0));
+        let max_dl = storage::load_settings().max_concurrent_downloads.clamp(2, 32) as usize;
+        let sem = Arc::new(tokio::sync::Semaphore::new(max_dl));
+        progress.emit("files", 0, total, "");
+        let mut handles = Vec::new();
+        for (f, url, dir, m) in downloads {
+            let client = client.clone();
+            let sem = sem.clone();
+            let done = done.clone();
+            let progress = progress.clone();
+            let dest = game_dir.join(dir).join(&f.file_name);
+            handles.push(tokio::spawn(async move {
+                let _permit = sem.acquire().await.map_err(|e| e.to_string())?;
+                packs::download_verified(&client, &url, &dest, f.sha1().as_deref(), f.file_length).await?;
+                let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+                progress.emit("files", n, total, &f.file_name);
+                let meta = crate::models::ContentMetaEntry {
+                    display_name: m.as_ref().map(|m| m.name.clone()).unwrap_or_else(|| f.display_name.clone()),
+                    version: Some(f.display_name.clone()),
+                    icon_url: m.as_ref().and_then(|m| m.icon()),
+                    website_url: m.as_ref().map(|m| m.website()),
+                    source: Some("curseforge".into()),
+                    project_id: Some(f.mod_id.to_string()),
+                };
+                Ok::<_, String>((format!("{dir}/{}", f.file_name), f.file_name.clone(), meta))
+            }));
+        }
+        let mut record_files = Vec::new();
+        let mut metas = Vec::new();
+        let mut errors = Vec::new();
+        for h in handles {
+            match h.await.map_err(|e| e.to_string())? {
+                Ok((rel, fname, meta)) => {
+                    record_files.push(rel);
+                    metas.push((fname, meta));
+                }
+                Err(e) => errors.push(e),
+            }
+        }
+        if !errors.is_empty() {
+            return Err(format!(
+                "{} file(s) failed to download. First error: {}",
+                errors.len(),
+                errors[0]
+            ));
+        }
+        packs::save_meta_bulk(&inst.id, metas);
 
-    if let Some(mut rec) = record_seed {
-        rec.files = record_files;
-        packs::save_record(&inst.id, &rec)?;
+        let overrides = manifest
+            .overrides
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("overrides")
+            .to_string();
+        record_files.extend(packs::extract_overrides(archive_path, &[overrides], &game_dir, &progress)?);
+
+        let mut keep_files = record_files.clone();
+        for p in &pending {
+            keep_files.push(format!("{}/{}", p.target_dir, p.file_name));
+        }
+        packs::commit_instance_update(&prepared, &keep_files)?;
+
+        if let Some(mut rec) = record_seed {
+            rec.files = record_files;
+            packs::save_record(&inst.id, &rec)?;
+        }
+        packs::save_pending(&inst.id, &pending)?;
+        let pending = packs::resolve_pending(&inst.id, &[])?;
+
+        progress.emit("done", 1, 1, "");
+        Ok(packs::PackInstallResult { instance: inst, pending })
+    })
+    .await;
+
+    if install_res.is_err() {
+        packs::rollback_failed_install(&prepared);
     }
-    packs::save_pending(&inst.id, &pending)?;
-    let pending = packs::resolve_pending(&inst.id, &[])?;
-
-    progress.emit("done", 1, 1, "");
-    Ok(packs::PackInstallResult { instance: inst, pending })
+    install_res
 }

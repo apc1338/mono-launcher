@@ -66,7 +66,7 @@ export class ClientDownloadService {
         this.unlisten = unlistenFn;
 
         // 2. Вызываем Rust-команду download_client
-        await invoke<void>("download_client", { url, destPath });
+        await invoke<string>("download_client", { url, destPath });
 
         // Отписываемся сразу после завершения скачивания (до запуска клиента)
         this.cleanupListener();
@@ -125,6 +125,14 @@ export class ClientDownloadService {
   private formatError(error: unknown): string {
     if (error instanceof Error) return error.message;
     if (typeof error === "string") return error;
+    if (error && typeof error === "object" && "message" in error) {
+      const msg = (error as { message?: unknown }).message;
+      if (typeof msg === "string") return msg;
+      if (msg && typeof msg === "object" && "details" in msg) {
+        const details = (msg as { details?: unknown }).details;
+        if (typeof details === "string") return details;
+      }
+    }
     return "Неизвестная ошибка";
   }
 }

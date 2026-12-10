@@ -4,30 +4,50 @@ use futures_util::StreamExt;
 use reqwest::Client;
 use serde::Deserialize;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use tauri::{AppHandle, Emitter};
 
 pub fn required_java_major(mc_version: &str) -> u32 {
     let trimmed = mc_version.trim();
+    let lower = trimmed.to_ascii_lowercase();
+
+    // Classic / Alpha / Beta / Infdev / Pre-classic versions always require Java 8
+    if lower.starts_with('b')
+        || lower.starts_with('a')
+        || lower.starts_with('c')
+        || lower.starts_with("inf-")
+        || lower.starts_with("rd-")
+    {
+        return 8;
+    }
 
     // Weekly snapshots like "26w05a", "25w14a", "24w14a", "21w19a"
-    if let Some(w_idx) = trimmed.find('w') {
-        if w_idx == 2 {
-            if let Ok(year) = trimmed[..2].parse::<u32>() {
+    if let Some((yr, rest)) = trimmed.split_once('w') {
+        if yr.len() == 2 {
+            if let Ok(year) = yr.parse::<u32>() {
+                let week: u32 = rest
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect::<String>()
+                    .parse()
+                    .unwrap_or(0);
                 if year >= 26 {
                     return 25;
                 }
-                if year >= 24 {
+                if year > 24 || (year == 24 && week >= 14) {
                     return 21;
                 }
-                if year >= 21 {
+                if year > 21 || (year == 21 && week >= 19) {
                     return 17;
                 }
                 return 8;
             }
         }
+    }
+
+    if !trimmed.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        return 8;
     }
 
     let parts: Vec<u32> = trimmed
@@ -58,7 +78,7 @@ pub fn required_java_major(mc_version: &str) -> u32 {
     21
 }
 
-fn probe_java_binary(path: &Path, managed: bool) -> Option<DetectedJava> {
+fn probe_java_with_arch(path: &Path, managed: bool) -> Option<(DetectedJava, bool)> {
     if !path.exists() {
         return None;
     }
@@ -94,12 +114,25 @@ fn probe_java_binary(path: &Path, managed: bool) -> Option<DetectedJava> {
             .ok()?
     };
 
-    Some(DetectedJava {
-        major,
-        version_string,
-        path: path.to_string_lossy().to_string(),
-        managed,
-    })
+    let path_str = path.to_string_lossy().to_string();
+    let combined_low = combined.to_ascii_lowercase();
+    let is_64bit = combined_low.contains("64-bit")
+        || (!combined_low.contains("32-bit")
+            && !path_str.to_ascii_lowercase().contains("program files (x86)"));
+
+    Some((
+        DetectedJava {
+            major,
+            version_string,
+            path: path_str,
+            managed,
+        },
+        is_64bit,
+    ))
+}
+
+fn probe_java_binary(path: &Path, managed: bool) -> Option<DetectedJava> {
+    probe_java_with_arch(path, managed).map(|(j, _)| j)
 }
 
 fn is_managed(path: &Path) -> bool {
@@ -274,12 +307,12 @@ pub fn detect_javas() -> Vec<DetectedJava> {
         .collect();
 
     // Each probe spawns a JVM (~0.3-1s+), so run them in parallel.
-    let mut found: Vec<DetectedJava> = std::thread::scope(|s| {
+    let mut found: Vec<(DetectedJava, bool)> = std::thread::scope(|s| {
         let handles: Vec<_> = candidates
             .iter()
             .map(|p| {
                 let managed = is_managed(p);
-                s.spawn(move || probe_java_binary(p, managed))
+                s.spawn(move || probe_java_with_arch(p, managed))
             })
             .collect();
         handles
@@ -288,9 +321,15 @@ pub fn detect_javas() -> Vec<DetectedJava> {
             .collect()
     });
 
-    // Same real runtime reached via different paths (e.g. PATH shim) -> keep one per version string + path tail is not reliable, so only sort
-    found.sort_by(|a, b| a.major.cmp(&b.major).then_with(|| a.path.cmp(&b.path)));
-    found
+    // Prefer 64-bit JVMs over 32-bit (Program Files (x86)), and managed runtimes over system ones.
+    found.sort_by(|(a, a64), (b, b64)| {
+        a.major
+            .cmp(&b.major)
+            .then_with(|| b64.cmp(a64))
+            .then_with(|| b.managed.cmp(&a.managed))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    found.into_iter().map(|(j, _)| j).collect()
 }
 fn find_java_exe_in_dir(dir: &Path) -> Option<PathBuf> {
     let direct = dir.join("bin").join("java.exe");
@@ -322,6 +361,8 @@ struct AdoptiumBinary {
 struct AdoptiumPackage {
     link: String,
     size: u64,
+    #[serde(default)]
+    checksum: Option<String>,
 }
 
 pub async fn download_java_runtime(
@@ -329,24 +370,40 @@ pub async fn download_java_runtime(
     major: u32,
     instance_id: Option<&str>,
 ) -> Result<String, String> {
-    let target_dir = storage::data_root().join("runtimes").join(format!("java-{major}"));
+    use sha2::{Digest, Sha256};
+
+    let runtimes_root = storage::data_root().join("runtimes");
+    let target_dir = runtimes_root.join(format!("java-{major}"));
     if let Some(existing) = find_java_exe_in_dir(&target_dir) {
-        return Ok(existing.to_string_lossy().to_string());
+        let ex_check = existing.clone();
+        let valid = tauri::async_runtime::spawn_blocking(move || probe_java_binary(&ex_check, true).is_some())
+            .await
+            .unwrap_or(false);
+        if valid {
+            return Ok(existing.to_string_lossy().to_string());
+        }
+        // Existing runtime directory is incomplete/corrupted — clean it before re-downloading.
+        let _ = fs::remove_dir_all(&target_dir);
     }
 
     let url = format!(
         "https://api.adoptium.net/v3/assets/latest/{major}/hotspot?architecture=x64&image_type=jre&os=windows&vendor=eclipse"
     );
     let client = Client::builder()
-        .user_agent("MonoLauncher/0.1.0")
+        .user_agent("MonoLauncher/0.2.2")
+        .connect_timeout(std::time::Duration::from_secs(15))
         .build()
         .map_err(|e| e.to_string())?;
 
-    let assets: Vec<AdoptiumAsset> = client
+    let api_resp = client
         .get(&url)
         .send()
         .await
-        .map_err(|e| format!("Adoptium API error: {e}"))?
+        .map_err(|e| format!("Adoptium API error: {e}"))?;
+    if !api_resp.status().is_success() {
+        return Err(format!("Adoptium API HTTP {}", api_resp.status()));
+    }
+    let assets: Vec<AdoptiumAsset> = api_resp
         .json()
         .await
         .map_err(|e| format!("Adoptium JSON error: {e}"))?;
@@ -357,24 +414,42 @@ pub async fn download_java_runtime(
         .binary
         .package;
 
-    let zip_path = storage::data_root()
-        .join("runtimes")
-        .join(format!("java-{major}.zip"));
+    fs::create_dir_all(&runtimes_root).map_err(|e| e.to_string())?;
+    let dl_id = uuid::Uuid::new_v4();
+    let zip_path = runtimes_root.join(format!(".java-{major}-{dl_id}.zip"));
 
     let resp = client
         .get(&pkg.link)
         .send()
         .await
         .map_err(|e| format!("Failed downloading Java {major}: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("Failed downloading Java {major}: HTTP {}", resp.status()));
+    }
 
     let total = resp.content_length().unwrap_or(pkg.size);
-    let mut file = fs::File::create(&zip_path).map_err(|e| e.to_string())?;
+    let mut file = tokio::fs::File::create(&zip_path)
+        .await
+        .map_err(|e| e.to_string())?;
     let mut stream = resp.bytes_stream();
     let mut downloaded: u64 = 0;
+    let mut hasher = Sha256::new();
 
     while let Some(chunk) = stream.next().await {
-        let data = chunk.map_err(|e| e.to_string())?;
-        file.write_all(&data).map_err(|e| e.to_string())?;
+        let data = match chunk {
+            Ok(d) => d,
+            Err(e) => {
+                drop(file);
+                let _ = fs::remove_file(&zip_path);
+                return Err(format!("Java {major} download interrupted: {e}"));
+            }
+        };
+        hasher.update(&data);
+        if let Err(e) = tokio::io::AsyncWriteExt::write_all(&mut file, &data).await {
+            drop(file);
+            let _ = fs::remove_file(&zip_path);
+            return Err(e.to_string());
+        }
         downloaded += data.len() as u64;
         if let Some(iid) = instance_id {
             let _ = app.emit(
@@ -389,32 +464,82 @@ pub async fn download_java_runtime(
             );
         }
     }
+    if let Err(e) = tokio::io::AsyncWriteExt::flush(&mut file).await {
+        drop(file);
+        let _ = fs::remove_file(&zip_path);
+        return Err(e.to_string());
+    }
     drop(file);
 
-    fs::create_dir_all(&target_dir).map_err(|e| e.to_string())?;
-    let zip_file = fs::File::open(&zip_path).map_err(|e| e.to_string())?;
-    let mut archive = zip::ZipArchive::new(zip_file).map_err(|e| e.to_string())?;
-    for i in 0..archive.len() {
-        let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
-        let Some(out_rel) = entry.enclosed_name() else {
-            continue;
-        };
-        let out_path = target_dir.join(out_rel);
-        if entry.is_dir() {
-            fs::create_dir_all(&out_path).map_err(|e| e.to_string())?;
-        } else {
-            if let Some(parent) = out_path.parent() {
-                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
-            let mut outfile = fs::File::create(&out_path).map_err(|e| e.to_string())?;
-            std::io::copy(&mut entry, &mut outfile).map_err(|e| e.to_string())?;
+    if total > 0 && downloaded != total {
+        let _ = fs::remove_file(&zip_path);
+        return Err(format!(
+            "Incomplete Java {major} download ({downloaded} of {total} bytes)"
+        ));
+    }
+    if let Some(ref expected_sha) = pkg.checksum {
+        let got_sha = hex::encode(hasher.finalize());
+        if !got_sha.eq_ignore_ascii_case(expected_sha) {
+            let _ = fs::remove_file(&zip_path);
+            return Err(format!("Java {major} SHA-256 checksum mismatch"));
         }
     }
-    let _ = fs::remove_file(&zip_path);
 
-    let java_exe = find_java_exe_in_dir(&target_dir)
-        .ok_or_else(|| format!("java.exe not found after extracting Java {major}"))?;
-    Ok(java_exe.to_string_lossy().to_string())
+    // Extract into a staging directory on a blocking thread, verify java.exe, then atomically rename into place.
+    let staging_dir = runtimes_root.join(format!(".tmp-java-{major}-{dl_id}"));
+    let zip_c = zip_path.clone();
+    let staging_c = staging_dir.clone();
+    let target_c = target_dir.clone();
+    let res = tauri::async_runtime::spawn_blocking(move || -> Result<PathBuf, String> {
+        let work = (|| -> Result<PathBuf, String> {
+            fs::create_dir_all(&staging_c).map_err(|e| e.to_string())?;
+            let zip_file = fs::File::open(&zip_c).map_err(|e| e.to_string())?;
+            let mut archive = zip::ZipArchive::new(zip_file).map_err(|e| e.to_string())?;
+            for i in 0..archive.len() {
+                let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
+                let Some(out_rel) = entry.enclosed_name() else {
+                    continue;
+                };
+                let out_path = staging_c.join(out_rel);
+                if entry.is_dir() {
+                    fs::create_dir_all(&out_path).map_err(|e| e.to_string())?;
+                } else {
+                    if let Some(parent) = out_path.parent() {
+                        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                    }
+                    let mut outfile = fs::File::create(&out_path).map_err(|e| e.to_string())?;
+                    std::io::copy(&mut entry, &mut outfile).map_err(|e| e.to_string())?;
+                }
+            }
+            let staged_java = find_java_exe_in_dir(&staging_c)
+                .ok_or_else(|| format!("java.exe not found after extracting Java {major}"))?;
+            if probe_java_binary(&staged_java, true).is_none() {
+                return Err(format!("Extracted Java {major} failed verification"));
+            }
+            if target_c.exists() {
+                // Another concurrent task may have completed installation already
+                if let Some(existing) = find_java_exe_in_dir(&target_c) {
+                    if probe_java_binary(&existing, true).is_some() {
+                        let _ = fs::remove_dir_all(&staging_c);
+                        return Ok(existing);
+                    }
+                }
+                let _ = fs::remove_dir_all(&target_c);
+            }
+            fs::rename(&staging_c, &target_c).map_err(|e| e.to_string())?;
+            find_java_exe_in_dir(&target_c)
+                .ok_or_else(|| format!("java.exe not found after installing Java {major}"))
+        })();
+        let _ = fs::remove_file(&zip_c);
+        if work.is_err() {
+            let _ = fs::remove_dir_all(&staging_c);
+        }
+        work
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    Ok(res.to_string_lossy().to_string())
 }
 
 pub async fn resolve_java_for_instance(
@@ -447,7 +572,9 @@ pub async fn resolve_java_for_instance(
             return Ok(exe.to_string_lossy().to_string());
         }
     }
-    let detected = detect_javas();
+    let detected = tauri::async_runtime::spawn_blocking(detect_javas)
+        .await
+        .unwrap_or_default();
     if let Some(exact) = detected.iter().find(|j| j.major == needed) {
         return Ok(exact.path.clone());
     }
@@ -458,4 +585,31 @@ pub async fn resolve_java_for_instance(
         }
     }
     download_java_runtime(app, needed, Some(instance_id)).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn required_java_major_handles_legacy_snapshots_and_drops() {
+        assert_eq!(required_java_major("b1.7.3"), 8);
+        assert_eq!(required_java_major("a1.2.6"), 8);
+        assert_eq!(required_java_major("c0.30_01c"), 8);
+        assert_eq!(required_java_major("rd-132211"), 8);
+        assert_eq!(required_java_major("inf-20100618"), 8);
+        assert_eq!(required_java_major("1.16.5"), 8);
+        assert_eq!(required_java_major("21w18a"), 8);
+
+        assert_eq!(required_java_major("21w19a"), 17);
+        assert_eq!(required_java_major("1.20.4"), 17);
+        assert_eq!(required_java_major("24w13a"), 17);
+
+        assert_eq!(required_java_major("24w14a"), 21);
+        assert_eq!(required_java_major("1.20.5"), 21);
+        assert_eq!(required_java_major("1.21.4"), 21);
+
+        assert_eq!(required_java_major("26.3"), 25);
+        assert_eq!(required_java_major("26w05a"), 25);
+    }
 }

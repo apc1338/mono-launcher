@@ -36,6 +36,11 @@ export function SettingsView({
     api.getLauncherVersion().then(setAppVersion).catch(() => {});
   }, []);
 
+  useEffect(() => {
+    setDraft(settings);
+    setRamInput(String(settings.defaultRamMb));
+  }, [settings]);
+
   const handleCheckUpdate = async () => {
     setCheckingUpdate(true);
     setUpToDateMsg(false);
@@ -57,11 +62,25 @@ export function SettingsView({
   const maxRam = Math.max(4096, Math.min(32768, Math.floor(systemInfo.totalRamMb / 1024) * 1024));
 
   const handleSave = async (next: LauncherSettings) => {
-    setDraft(next);
-    setRamInput(String(next.defaultRamMb));
-    await onSaveSettings(next);
-    setSaved(true);
-    setTimeout(() => setSaved(false), 1500);
+    const sanitized: LauncherSettings = {
+      ...next,
+      dataDir: next.dataDir.trim() || settings.dataDir,
+      defaultRamMb: Math.max(512, Math.round(Number(next.defaultRamMb) || settings.defaultRamMb || 4096)),
+      defaultWidth: Math.max(640, Math.round(Number(next.defaultWidth) || 1280)),
+      defaultHeight: Math.max(480, Math.round(Number(next.defaultHeight) || 720)),
+      maxConcurrentDownloads: Math.max(1, Math.min(32, Math.round(Number(next.maxConcurrentDownloads) || 8))),
+    };
+    const prev = draft;
+    setDraft(sanitized);
+    setRamInput(String(sanitized.defaultRamMb));
+    try {
+      await onSaveSettings(sanitized);
+      setSaved(true);
+      setTimeout(() => setSaved(false), 1500);
+    } catch {
+      setDraft(prev);
+      setRamInput(String(prev.defaultRamMb));
+    }
   };
 
   const commitRamInput = (raw: string) => {
@@ -76,9 +95,12 @@ export function SettingsView({
 
   const handleInstallJava = async (major: number) => {
     setDownloadingJava(major);
+    setJavaError(null);
     try {
       await api.installJavaRuntime(major);
       await onRefreshSystemInfo();
+    } catch (e) {
+      setJavaError({ major, msg: String(e) });
     } finally {
       setDownloadingJava(null);
     }
@@ -204,6 +226,8 @@ export function SettingsView({
                   setRamInput(String(v));
                 }}
                 onMouseUp={() => handleSave(draft)}
+                onTouchEnd={() => handleSave(draft)}
+                onKeyUp={() => handleSave(draft)}
                 className="w-full"
               />
             </div>

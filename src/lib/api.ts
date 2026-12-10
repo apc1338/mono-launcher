@@ -328,9 +328,9 @@ export const api = {
     return invoke<number>("launch_horizon", params);
   },
 
-  async downloadClient(url: string, destPath: string): Promise<void> {
-    if (!isTauri()) return;
-    return invoke<void>("download_client", { url, destPath });
+  async downloadClient(url: string, destPath: string): Promise<string> {
+    if (!isTauri()) return destPath;
+    return invoke<string>("download_client", { url, destPath });
   },
 
   async onDownloadProgress(

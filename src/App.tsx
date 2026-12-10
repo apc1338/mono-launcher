@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Plus } from "lucide-react";
 import {
   ActiveView,
@@ -152,7 +152,14 @@ export default function App() {
     };
   }, []);
 
-  // Tauri event subscriptions
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
+  const statusesRef = useRef(statuses);
+  statusesRef.current = statuses;
+  const instancesRef = useRef(instances);
+  instancesRef.current = instances;
+
+  // Tauri event subscriptions (subscribed once; reads latest settings via ref)
   useEffect(() => {
     let cancelled = false;
     let unProgress: (() => void) | undefined;
@@ -199,18 +206,24 @@ export default function App() {
     });
 
     api.onInstanceStatus((ev) => {
+      const cfg = settingsRef.current;
       setStatuses((prev) => ({ ...prev, [ev.instanceId]: ev.status }));
       if (ev.status !== "launching") {
         setProgressMap((prev) => ({ ...prev, [ev.instanceId]: null }));
       }
-      if (ev.status === "running" && settings.closeOnLaunch) {
+      if (ev.status === "running" && cfg.closeOnLaunch) {
         api.window.hide();
       }
-      if (ev.status === "crashed" && settings.openConsoleOnCrash) {
-        setActiveView({ type: "instance", instanceId: ev.instanceId, initialTab: "console" });
+      if (ev.status === "crashed" && cfg.openConsoleOnCrash) {
+        setActiveView({
+          type: "instance",
+          instanceId: ev.instanceId,
+          initialTab: "console",
+          tabNonce: Date.now(),
+        });
       }
       if (ev.status === "idle" || ev.status === "crashed") {
-        if (settings.closeOnLaunch) {
+        if (cfg.closeOnLaunch) {
           api.window.restore();
         }
         api.listInstances().then(setInstances).catch(() => {});
@@ -227,7 +240,7 @@ export default function App() {
       unStatus?.();
       unPack?.();
     };
-  }, [settings.closeOnLaunch, settings.openConsoleOnCrash]);
+  }, []);
 
   const selectedInstance = useMemo(() => {
     if (activeView.type !== "instance") return null;
@@ -236,21 +249,31 @@ export default function App() {
 
   const handleLaunch = useCallback(
     async (instanceId: string, quickPlayWorld?: string | null) => {
+      const currentStatus = statusesRef.current[instanceId] ?? "idle";
+      if (currentStatus === "launching" || currentStatus === "running") return;
       setBannerError(null);
       if (!activeAccount) {
         setShowAccountsModal(true);
         return;
       }
+      setStatuses((prev) => ({ ...prev, [instanceId]: "launching" }));
       try {
         await api.launchInstance(instanceId, quickPlayWorld);
       } catch (err) {
-        setStatuses((prev) => ({ ...prev, [instanceId]: "idle" }));
-        setProgressMap((prev) => ({ ...prev, [instanceId]: null }));
-        setBannerError(String(err));
+        const msg = String(err);
+        if (!msg.includes("already running")) {
+          setStatuses((prev) => ({ ...prev, [instanceId]: "idle" }));
+          setProgressMap((prev) => ({ ...prev, [instanceId]: null }));
+        }
+        setBannerError(msg);
       }
     },
     [activeAccount]
   );
+
+  const handleStop = useCallback((instanceId: string) => {
+    api.stopInstance(instanceId).catch((err) => setBannerError(String(err)));
+  }, []);
 
   // Global keyboard shortcuts: Ctrl+Enter (launch active instance)
   useEffect(() => {
@@ -336,19 +359,25 @@ export default function App() {
           onOpenHome={() => setActiveView({ type: "home" })}
           onOpenAllInstances={() => setActiveView({ type: "instances" })}
           onSelectInstance={(id, initialTab) =>
-            setActiveView({ type: "instance", instanceId: id, initialTab })
+            setActiveView({
+              type: "instance",
+              instanceId: id,
+              initialTab,
+              tabNonce: initialTab ? Date.now() : undefined,
+            })
           }
           onOpenModrinth={() => setActiveView({ type: "modrinth" })}
           onOpenSettings={() => setActiveView({ type: "settings" })}
           onOpenCreateModal={() => setShowCreateModal(true)}
           onOpenAccountsModal={() => setShowAccountsModal(true)}
           onLaunchInstance={handleLaunch}
-          onStopInstance={(id) => api.stopInstance(id)}
+          onStopInstance={handleStop}
           onToggleFavorite={async (id) => {
-            const target = instances.find((i) => i.id === id);
+            const prev = instancesRef.current;
+            const target = prev.find((i) => i.id === id);
             if (!target) return;
             const updated: Instance = { ...target, favorite: !target.favorite };
-            const others = instances.filter((i) => i.id !== id);
+            const others = prev.filter((i) => i.id !== id);
             const favs = others.filter((i) => i.favorite);
             const regs = others.filter((i) => !i.favorite);
             const next = updated.favorite ? [updated, ...favs, ...regs] : [...favs, updated, ...regs];
@@ -357,22 +386,25 @@ export default function App() {
               await api.updateInstance(updated);
               await api.reorderInstances(next.map((i) => i.id));
             } catch (err) {
+              setInstances(prev);
               setBannerError(String(err));
             }
           }}
           onRenameInstance={async (id, newName) => {
-            const target = instances.find((i) => i.id === id);
+            const prev = instancesRef.current;
+            const target = prev.find((i) => i.id === id);
             if (!target) return;
             const updated: Instance = { ...target, name: newName };
-            setInstances((prev) => prev.map((i) => (i.id === id ? updated : i)));
+            setInstances((cur) => cur.map((i) => (i.id === id ? updated : i)));
             try {
               await api.updateInstance(updated);
             } catch (err) {
+              setInstances(prev);
               setBannerError(String(err));
             }
           }}
           onCloneInstance={async (id) => {
-            const target = instances.find((i) => i.id === id);
+            const target = instancesRef.current.find((i) => i.id === id);
             if (!target) return;
             try {
               const cloned = await api.cloneInstance(id, `${target.name} (Copy)`);
@@ -401,9 +433,10 @@ export default function App() {
             }
           }}
           onReorderGroup={async (group, orderedIds) => {
-            const favs = instances.filter((i) => i.favorite);
-            const regs = instances.filter((i) => !i.favorite);
-            const byId = new Map(instances.map((i) => [i.id, i]));
+            const prev = instancesRef.current;
+            const favs = prev.filter((i) => i.favorite);
+            const regs = prev.filter((i) => !i.favorite);
+            const byId = new Map(prev.map((i) => [i.id, i]));
             const reordered = orderedIds
               .map((id) => byId.get(id))
               .filter((x): x is Instance => Boolean(x));
@@ -412,6 +445,7 @@ export default function App() {
             try {
               await api.reorderInstances(next.map((i) => i.id));
             } catch (err) {
+              setInstances(prev);
               setBannerError(String(err));
             }
           }}
@@ -447,7 +481,7 @@ export default function App() {
               activeAccount={activeAccount}
               onSelectInstance={(id) => setActiveView({ type: "instance", instanceId: id })}
               onLaunchInstance={handleLaunch}
-              onStopInstance={(id) => api.stopInstance(id)}
+              onStopInstance={handleStop}
               onOpenInstanceFolder={(id) => {
                 api.openInstanceFolder(id).catch((err) => setBannerError(String(err)));
               }}
@@ -462,15 +496,21 @@ export default function App() {
               instances={instances}
               statuses={statuses}
               onSelectInstance={(id, initialTab) =>
-                setActiveView({ type: "instance", instanceId: id, initialTab })
+                setActiveView({
+                  type: "instance",
+                  instanceId: id,
+                  initialTab,
+                  tabNonce: initialTab ? Date.now() : undefined,
+                })
               }
               onLaunchInstance={handleLaunch}
-              onStopInstance={(id) => api.stopInstance(id)}
+              onStopInstance={handleStop}
               onToggleFavorite={async (id) => {
-                const target = instances.find((i) => i.id === id);
+                const prev = instancesRef.current;
+                const target = prev.find((i) => i.id === id);
                 if (!target) return;
                 const updated: Instance = { ...target, favorite: !target.favorite };
-                const others = instances.filter((i) => i.id !== id);
+                const others = prev.filter((i) => i.id !== id);
                 const favs = others.filter((i) => i.favorite);
                 const regs = others.filter((i) => !i.favorite);
                 const next = updated.favorite
@@ -481,6 +521,7 @@ export default function App() {
                   await api.updateInstance(updated);
                   await api.reorderInstances(next.map((i) => i.id));
                 } catch (err) {
+                  setInstances(prev);
                   setBannerError(String(err));
                 }
               }}
@@ -505,12 +546,13 @@ export default function App() {
               t={t}
               instance={selectedInstance}
               initialTab={activeView.initialTab}
+              initialTabNonce={activeView.tabNonce}
               status={statuses[selectedInstance.id] ?? "idle"}
               progress={progressMap[selectedInstance.id] ?? null}
               logs={logsMap[selectedInstance.id] ?? []}
               totalRamMb={systemInfo.totalRamMb}
               onLaunch={(world) => handleLaunch(selectedInstance.id, world)}
-              onStop={() => api.stopInstance(selectedInstance.id)}
+              onStop={() => handleStop(selectedInstance.id)}
               onClearLogs={() =>
                 setLogsMap((prev) => ({ ...prev, [selectedInstance.id]: [] }))
               }
@@ -527,8 +569,7 @@ export default function App() {
               }}
               onDeleteInstance={async (id) => {
                 await api.deleteInstance(id);
-                const next = instances.filter((i) => i.id !== id);
-                setInstances(next);
+                setInstances((prev) => prev.filter((i) => i.id !== id));
                 setActiveView({ type: "home" });
               }}
               onCloneInstance={async (id, newName) => {
@@ -592,8 +633,23 @@ export default function App() {
               settings={settings}
               systemInfo={systemInfo}
               onSaveSettings={async (next) => {
+                const prev = settingsRef.current;
                 setSettings(next);
-                await api.updateSettings(next);
+                try {
+                  await api.updateSettings(next);
+                  if (next.dataDir !== prev.dataDir) {
+                    const [insts, accs] = await Promise.all([
+                      api.listInstances(),
+                      api.getAccounts(),
+                    ]);
+                    setInstances(insts);
+                    setAccounts(accs);
+                  }
+                } catch (err) {
+                  setSettings(prev);
+                  setBannerError(String(err));
+                  throw err;
+                }
               }}
               onRefreshSystemInfo={refreshSystemInfo}
               onUpdateFound={(info) => setUpdateInfo(info)}

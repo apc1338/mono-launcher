@@ -191,14 +191,24 @@ pub async fn download_and_apply_update(
     let mut header_filled = 0usize;
 
     while let Some(chunk_res) = stream.next().await {
-        let chunk = chunk_res.map_err(|e| format!("Download interrupted: {e}"))?;
+        let chunk = match chunk_res {
+            Ok(c) => c,
+            Err(e) => {
+                drop(file);
+                let _ = fs::remove_file(&staged_path);
+                return Err(format!("Download interrupted: {e}"));
+            }
+        };
         if header_filled < 2 {
             let need = (2 - header_filled).min(chunk.len());
             header[header_filled..header_filled + need].copy_from_slice(&chunk[..need]);
             header_filled += need;
         }
-        file.write_all(&chunk)
-            .map_err(|e| format!("Failed writing update file: {e}"))?;
+        if let Err(e) = file.write_all(&chunk) {
+            drop(file);
+            let _ = fs::remove_file(&staged_path);
+            return Err(format!("Failed writing update file: {e}"));
+        }
         downloaded += chunk.len() as u64;
         if downloaded - last_emit >= 65_536 || (total > 0 && downloaded >= total) {
             last_emit = downloaded;
@@ -212,8 +222,19 @@ pub async fn download_and_apply_update(
             );
         }
     }
-    file.flush().map_err(|e| e.to_string())?;
+    if let Err(e) = file.flush() {
+        drop(file);
+        let _ = fs::remove_file(&staged_path);
+        return Err(e.to_string());
+    }
     drop(file);
+
+    if total > 0 && downloaded != total {
+        let _ = fs::remove_file(&staged_path);
+        return Err(format!(
+            "Incomplete update download ({downloaded} of {total} bytes)"
+        ));
+    }
 
     if downloaded < 1024 || &header != b"MZ" {
         let _ = fs::remove_file(&staged_path);
@@ -244,9 +265,12 @@ pub async fn download_and_apply_update(
             return Err(format!("Failed placing updated executable: {e}"));
         }
 
-        std::process::Command::new(&current_exe)
-            .spawn()
-            .map_err(|e| format!("Failed launching updated executable: {e}"))?;
+        if let Err(e) = std::process::Command::new(&current_exe).spawn() {
+            // Roll back the failed replacement so the original launcher remains intact
+            let _ = fs::remove_file(&current_exe);
+            let _ = fs::rename(&backup_path, &current_exe);
+            return Err(format!("Failed launching updated executable: {e}"));
+        }
 
         app.exit(0);
     }

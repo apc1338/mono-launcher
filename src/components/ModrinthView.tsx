@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   Check,
@@ -97,28 +97,42 @@ export function ModrinthView({
 
   const sentinelRef = useRef<HTMLDivElement>(null);
   const disallowsRust = kind === "mod";
-  const availableInstances = disallowsRust
-    ? instances.filter((i) => i.edition !== "rust")
-    : instances;
+  const availableInstances = useMemo(
+    () => (disallowsRust ? instances.filter((i) => i.edition !== "rust") : instances),
+    [disallowsRust, instances]
+  );
   const targetInstance = availableInstances.find((i) => i.id === targetId) ?? null;
+
+  const [loadMoreExhausted, setLoadMoreExhausted] = useState(false);
+  const installedReqIdRef = useRef(0);
+  const versionsReqIdRef = useRef(0);
+  const batchReqIdRef = useRef(0);
 
   useEffect(() => {
     setKind(initialKind);
   }, [initialKind]);
 
+  // Apply initialTargetInstanceId only when it changes (not when user manually picks another target)
   useEffect(() => {
     if (
       initialTargetInstanceId &&
       availableInstances.some((i) => i.id === initialTargetInstanceId)
     ) {
       setTargetId(initialTargetInstanceId);
-    } else if (!availableInstances.some((i) => i.id === targetId)) {
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialTargetInstanceId]);
+
+  // Ensure targetId remains valid if the selected instance is deleted or disallowed (e.g. Rust on Mods)
+  useEffect(() => {
+    if (!availableInstances.some((i) => i.id === targetId)) {
       setTargetId(availableInstances[0]?.id ?? "");
     }
-  }, [initialTargetInstanceId, availableInstances, targetId]);
+  }, [availableInstances, targetId]);
 
   const refreshInstalledOnDisk = useCallback(
     async (instanceId: string | undefined, projectKind: ProjectKind) => {
+      const reqId = ++installedReqIdRef.current;
       if (!instanceId || projectKind === "modpack") {
         setInstalledOnDisk({ keys: new Set(), titles: new Set() });
         return;
@@ -131,6 +145,7 @@ export function ModrinthView({
             : "mod";
       try {
         const items = await api.listContent(instanceId, contentKind);
+        if (reqId !== installedReqIdRef.current) return;
         const keys = new Set<string>();
         const titles = new Set<string>();
         for (const it of items) {
@@ -142,7 +157,9 @@ export function ModrinthView({
         }
         setInstalledOnDisk({ keys, titles });
       } catch {
-        setInstalledOnDisk({ keys: new Set(), titles: new Set() });
+        if (reqId === installedReqIdRef.current) {
+          setInstalledOnDisk({ keys: new Set(), titles: new Set() });
+        }
       }
     },
     []
@@ -150,6 +167,7 @@ export function ModrinthView({
 
   useEffect(() => {
     setInstalledMap({});
+    setSelectedMap({});
   }, [targetInstance?.id]);
 
   useEffect(() => {
@@ -197,6 +215,9 @@ export function ModrinthView({
         // Drop stale responses (user already switched tab/query)
         if (reqId !== reqIdRef.current) return;
         setTotalHits(res.totalHits);
+        if (append && res.hits.length === 0) {
+          setLoadMoreExhausted(true);
+        }
         setHits((prev) => {
           if (!append) {
             cacheRef.current.set(cacheKey, { hits: res.hits, total: res.totalHits });
@@ -204,15 +225,25 @@ export function ModrinthView({
           }
           const seen = new Set(prev.map((h) => `${h.source}:${h.projectId}`));
           const merged = [...prev];
+          let added = 0;
           for (const item of res.hits) {
             const key = `${item.source}:${item.projectId}`;
-            if (!seen.has(key)) merged.push(item);
+            if (!seen.has(key)) {
+              merged.push(item);
+              added++;
+            }
+          }
+          if (added === 0) {
+            setLoadMoreExhausted(true);
           }
           cacheRef.current.set(cacheKey, { hits: merged, total: res.totalHits });
           return merged;
         });
       } catch (e) {
-        if (reqId === reqIdRef.current) setError(String(e));
+        if (reqId === reqIdRef.current) {
+          setError(String(e));
+          if (append) setLoadMoreExhausted(true);
+        }
       } finally {
         if (reqId === reqIdRef.current) {
           setLoading(false);
@@ -225,6 +256,7 @@ export function ModrinthView({
   );
 
   useEffect(() => {
+    setLoadMoreExhausted(false);
     const cached = cacheRef.current.get(cacheKey);
     if (cached) {
       // show instantly, no refetch
@@ -283,7 +315,7 @@ export function ModrinthView({
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cacheKey, loading, hits.length > 0]);
-  const hasMore = hits.length < totalHits;
+  const hasMore = !loadMoreExhausted && hits.length < totalHits;
 
   useEffect(() => {
     const node = sentinelRef.current;
@@ -346,6 +378,7 @@ export function ModrinthView({
   };
 
   const openVersionsModal = async (hit: CatalogHit) => {
+    const reqId = ++versionsReqIdRef.current;
     setVersionsHit(hit);
     setVersionsList([]);
     setVersionsLoading(true);
@@ -361,11 +394,12 @@ export function ModrinthView({
             ? targetInstance.loader
             : undefined,
       });
+      if (reqId !== versionsReqIdRef.current) return;
       setVersionsList(list);
     } catch (e) {
-      setError(String(e));
+      if (reqId === versionsReqIdRef.current) setError(String(e));
     } finally {
-      setVersionsLoading(false);
+      if (reqId === versionsReqIdRef.current) setVersionsLoading(false);
     }
   };
 
@@ -439,6 +473,7 @@ export function ModrinthView({
 
   const openBatchConfirm = async () => {
     if (!targetInstance || selectedList.length === 0) return;
+    const reqId = ++batchReqIdRef.current;
     setBatchModalOpen(true);
     setBatchResolving(true);
     setBatchFiles([]);
@@ -446,6 +481,7 @@ export function ModrinthView({
     setBatchError(null);
     try {
       const files = await api.resolveCatalogBatch(targetInstance.id, selectedList);
+      if (reqId !== batchReqIdRef.current) return;
       setBatchFiles(files);
       const checked: Record<string, boolean> = {};
       for (const f of files) {
@@ -453,9 +489,9 @@ export function ModrinthView({
       }
       setBatchChecked(checked);
     } catch (e) {
-      setBatchError(String(e));
+      if (reqId === batchReqIdRef.current) setBatchError(String(e));
     } finally {
-      setBatchResolving(false);
+      if (reqId === batchReqIdRef.current) setBatchResolving(false);
     }
   };
 
@@ -1043,7 +1079,9 @@ export function ModrinthView({
       {versionsHit && (
         <div
           className="fixed inset-0 z-50 bg-black/60 backdrop-blur-[2px] flex items-center justify-center p-4 mono-backdrop-enter"
-          onClick={() => setVersionsHit(null)}
+          onClick={() => {
+            if (!installingVersionId) setVersionsHit(null);
+          }}
         >
           <div
             className="w-full max-w-2xl max-h-[80vh] rounded-[16px] bg-[#19191b] border border-[#ededed]/[0.1] flex flex-col overflow-hidden mono-modal-enter"
@@ -1081,8 +1119,11 @@ export function ModrinthView({
                 </button>
                 <button
                   type="button"
-                  onClick={() => setVersionsHit(null)}
-                  className="w-8 h-8 rounded-[8px] flex items-center justify-center text-[#85858b] hover:text-[#ededed] hover:bg-[#ededed]/[0.06]"
+                  disabled={Boolean(installingVersionId)}
+                  onClick={() => {
+                    if (!installingVersionId) setVersionsHit(null);
+                  }}
+                  className="w-8 h-8 rounded-[8px] flex items-center justify-center text-[#85858b] hover:text-[#ededed] hover:bg-[#ededed]/[0.06] disabled:opacity-40"
                 >
                   <X size={16} strokeWidth={1.5} />
                 </button>
@@ -1149,7 +1190,7 @@ export function ModrinthView({
 
                       <button
                         type="button"
-                        disabled={busy || (kind !== "modpack" && !targetInstance)}
+                        disabled={Boolean(installingVersionId) || (kind !== "modpack" && !targetInstance)}
                         onClick={() => handleInstallSpecificVersion(ver)}
                         className={`h-8 px-3 rounded-[8px] text-[12px] font-medium shrink-0 disabled:opacity-50 ${
                           kind === "modpack" || ver.compatible ? "mono-btn-primary" : "mono-btn-secondary"

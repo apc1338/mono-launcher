@@ -57,6 +57,7 @@ interface InstanceViewProps {
   t: Dict;
   instance: Instance;
   initialTab?: "mod" | "console" | "settings";
+  initialTabNonce?: number;
   status: InstanceRuntimeStatus;
   progress: LaunchProgressEvent | null;
   logs: GameLogEvent[];
@@ -125,6 +126,7 @@ export function InstanceView({
   t,
   instance,
   initialTab,
+  initialTabNonce,
   status,
   progress,
   logs,
@@ -271,12 +273,15 @@ export function InstanceView({
   const [checkingUpdates, setCheckingUpdates] = useState(false);
   const [updatesChecked, setUpdatesChecked] = useState(false);
   const [updatingFiles, setUpdatingFiles] = useState<Record<string, boolean>>({});
+  const contentReqIdRef = useRef(0);
+  const updatesReqIdRef = useRef(0);
+  const versionPickerReqIdRef = useRef(0);
 
   const maxRamSlider = Math.max(4096, Math.min(32768, Math.floor(totalRamMb / 1024) * 1024));
 
   useEffect(() => {
     if (initialTab) setActiveTab(initialTab);
-  }, [initialTab]);
+  }, [initialTab, initialTabNonce]);
 
   useEffect(() => {
     setName(instance.name);
@@ -293,19 +298,42 @@ export function InstanceView({
     setLoaderVersionDraft(instance.loaderVersion ?? "");
     setLoaderError(null);
     setSavedFlag(false);
-  }, [instance]);
+  }, [
+    instance.id,
+    instance.name,
+    instance.ramMb,
+    instance.windowWidth,
+    instance.windowHeight,
+    instance.fullscreen,
+    instance.jvmArgs,
+    instance.javaPath,
+    instance.javaMajor,
+    instance.mcVersion,
+    instance.loader,
+    instance.loaderVersion,
+  ]);
 
   const loadContent = async (kind: "mod" | "resourcepack" | "shaderpack") => {
-    const items = await api.listContent(instance.id, kind);
-    setContent(items);
+    const reqId = ++contentReqIdRef.current;
+    try {
+      const items = await api.listContent(instance.id, kind);
+      if (reqId === contentReqIdRef.current) {
+        setContent(items);
+      }
+    } catch {
+      // ignore transient read errors
+    }
   };
 
   useEffect(() => {
+    updatesReqIdRef.current++;
     setUpdatesMap({});
     setUpdatesChecked(false);
+    setCheckingUpdates(false);
     if (activeTab === "mod" || activeTab === "resourcepack" || activeTab === "shaderpack") {
       loadContent(activeTab);
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [instance.id, activeTab, pendingRefreshKey]);
 
   // Native file drag-and-drop into Mods / Resourcepacks / Shaders tabs
@@ -315,9 +343,12 @@ export function InstanceView({
       return;
     }
     const tab = activeTab;
+    const iid = instance.id;
+    let cancelled = false;
     let unlisten: (() => void) | undefined;
     api
       .onFileDrop(async (ev) => {
+        if (cancelled) return;
         if (ev.type === "enter" || ev.type === "over") {
           setFileDragOver(true);
         } else if (ev.type === "leave") {
@@ -325,15 +356,24 @@ export function InstanceView({
         } else if (ev.type === "drop") {
           setFileDragOver(false);
           if (ev.paths.length > 0) {
-            await api.addLocalContent(instance.id, tab, ev.paths);
-            await loadContent(tab);
+            try {
+              await api.addLocalContent(iid, tab, ev.paths);
+              if (!cancelled) await loadContent(tab);
+            } catch {
+              // ignore drop errors
+            }
           }
         }
       })
       .then((u) => {
-        unlisten = u;
+        if (cancelled) {
+          u();
+        } else {
+          unlisten = u;
+        }
       });
     return () => {
+      cancelled = true;
       unlisten?.();
       setFileDragOver(false);
     };
@@ -342,36 +382,45 @@ export function InstanceView({
 
   const handleCheckUpdates = async () => {
     if (activeTab !== "mod" && activeTab !== "resourcepack" && activeTab !== "shaderpack") return;
+    const tab = activeTab;
+    const reqId = ++updatesReqIdRef.current;
     setCheckingUpdates(true);
     try {
-      const list = await api.checkContentUpdates(instance.id, activeTab);
+      const list = await api.checkContentUpdates(instance.id, tab);
+      if (reqId !== updatesReqIdRef.current) return;
       const next: Record<string, ContentUpdate> = {};
       for (const u of list) next[u.filename] = u;
       setUpdatesMap(next);
       setUpdatesChecked(true);
+    } catch {
+      // network/API failure — do not claim everything is up to date
     } finally {
-      setCheckingUpdates(false);
+      if (reqId === updatesReqIdRef.current) setCheckingUpdates(false);
     }
   };
 
   const handleApplyOneUpdate = async (u: ContentUpdate) => {
     if (activeTab !== "mod" && activeTab !== "resourcepack" && activeTab !== "shaderpack") return;
+    const tab = activeTab;
+    const reqId = updatesReqIdRef.current;
     setUpdatingFiles((prev) => ({ ...prev, [u.filename]: true }));
     try {
       await api.applyContentUpdate({
         instanceId: instance.id,
-        kind: activeTab,
+        kind: tab,
         currentFilename: u.filename,
         source: u.source,
         projectId: u.projectId,
         versionId: u.latestVersionId,
       });
-      setUpdatesMap((prev) => {
-        const next = { ...prev };
-        delete next[u.filename];
-        return next;
-      });
-      await loadContent(activeTab);
+      if (reqId === updatesReqIdRef.current) {
+        setUpdatesMap((prev) => {
+          const next = { ...prev };
+          delete next[u.filename];
+          return next;
+        });
+        await loadContent(tab);
+      }
     } finally {
       setUpdatingFiles((prev) => {
         const next = { ...prev };
@@ -490,6 +539,7 @@ export function InstanceView({
   const openVersionPicker = async (item: InstalledContent) => {
     if (!item.source || !item.projectId) return;
     if (activeTab !== "mod" && activeTab !== "resourcepack" && activeTab !== "shaderpack") return;
+    const reqId = ++versionPickerReqIdRef.current;
     setVersionPickerItem(item);
     setVersionPickerList([]);
     setVersionPickerLoading(true);
@@ -507,11 +557,12 @@ export function InstanceView({
             ? instance.loader
             : undefined,
       });
+      if (reqId !== versionPickerReqIdRef.current) return;
       setVersionPickerList(list);
     } catch (err) {
-      setVersionPickerErr(String(err));
+      if (reqId === versionPickerReqIdRef.current) setVersionPickerErr(String(err));
     } finally {
-      setVersionPickerLoading(false);
+      if (reqId === versionPickerReqIdRef.current) setVersionPickerLoading(false);
     }
   };
 
@@ -581,14 +632,38 @@ export function InstanceView({
 
   const handleToggleItem = async (item: InstalledContent) => {
     if (activeTab !== "mod" && activeTab !== "resourcepack" && activeTab !== "shaderpack") return;
-    await api.toggleContent(instance.id, activeTab, item.filename);
-    await loadContent(activeTab);
+    const tab = activeTab;
+    try {
+      const newFilename = await api.toggleContent(instance.id, tab, item.filename);
+      setUpdatesMap((prev) => {
+        const existing = prev[item.filename];
+        if (!existing) return prev;
+        const next = { ...prev };
+        delete next[item.filename];
+        next[newFilename] = { ...existing, filename: newFilename };
+        return next;
+      });
+      await loadContent(tab);
+    } catch {
+      // ignore toggle errors
+    }
   };
 
   const handleDeleteItem = async (item: InstalledContent) => {
     if (activeTab !== "mod" && activeTab !== "resourcepack" && activeTab !== "shaderpack") return;
-    await api.deleteContent(instance.id, activeTab, item.filename);
-    await loadContent(activeTab);
+    const tab = activeTab;
+    try {
+      await api.deleteContent(instance.id, tab, item.filename);
+      setUpdatesMap((prev) => {
+        if (!prev[item.filename]) return prev;
+        const next = { ...prev };
+        delete next[item.filename];
+        return next;
+      });
+      await loadContent(tab);
+    } catch {
+      // ignore delete errors
+    }
   };
 
   const commitRamInput = (raw: string) => {
@@ -616,8 +691,8 @@ export function InstanceView({
         loader: loaderDraft,
         loaderVersion: loaderDraft === "vanilla" ? null : loaderVersionDraft || null,
         ramMb: clampedRam,
-        windowWidth: Math.max(640, windowWidth || 1280),
-        windowHeight: Math.max(480, windowHeight || 720),
+        windowWidth: Math.max(640, Math.round(Number(windowWidth) || 1280)),
+        windowHeight: Math.max(480, Math.round(Number(windowHeight) || 720)),
         fullscreen,
         jvmArgs: jvmArgs.trim(),
         javaPath: javaPath.trim() ? javaPath.trim() : null,

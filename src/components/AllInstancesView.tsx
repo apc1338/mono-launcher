@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   FolderOpen,
   Play,
@@ -84,6 +84,14 @@ export function AllInstancesView({
 
   const hasRust = instances.some((i) => i.edition === "rust");
   const hasFavs = instances.some((i) => i.favorite);
+
+  useEffect(() => {
+    if (filter === "favorites" && !hasFavs) {
+      setFilter("all");
+    } else if ((filter === "rust" || filter === "java") && !hasRust) {
+      setFilter("all");
+    }
+  }, [filter, hasFavs, hasRust]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();

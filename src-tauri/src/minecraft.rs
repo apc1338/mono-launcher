@@ -18,7 +18,69 @@ use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::Semaphore;
 
-pub type RunningMap = Arc<Mutex<HashMap<String, u32>>>;
+#[derive(Debug, Clone, Copy)]
+pub struct RunningEntry {
+    pub pid: u32,
+    pub stopping: bool,
+}
+
+pub type RunningMap = Arc<Mutex<HashMap<String, RunningEntry>>>;
+
+struct LaunchSlotGuard {
+    running: RunningMap,
+    app: AppHandle,
+    instance_id: String,
+    active: bool,
+    emitted_launching: bool,
+}
+
+impl LaunchSlotGuard {
+    fn acquire(running: RunningMap, app: AppHandle, instance_id: String) -> Result<Self, String> {
+        {
+            let mut map = running.lock().map_err(|_| "State lock poisoned")?;
+            if map.contains_key(&instance_id) {
+                return Err("Instance is already running".into());
+            }
+            map.insert(instance_id.clone(), RunningEntry { pid: 0, stopping: false });
+        }
+        Ok(Self {
+            running,
+            app,
+            instance_id,
+            active: true,
+            emitted_launching: false,
+        })
+    }
+
+    fn mark_launching(&mut self) {
+        self.emitted_launching = true;
+    }
+
+    fn is_stopping(&self) -> bool {
+        self.running
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&self.instance_id).copied())
+            .is_some_and(|e| e.stopping)
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for LaunchSlotGuard {
+    fn drop(&mut self) {
+        if self.active {
+            if let Ok(mut map) = self.running.lock() {
+                map.remove(&self.instance_id);
+            }
+            if self.emitted_launching {
+                emit_status(&self.app, &self.instance_id, "idle", None);
+            }
+        }
+    }
+}
 
 pub(crate) fn http_client() -> Result<Client, String> {
     Client::builder()
@@ -151,7 +213,9 @@ pub async fn fetch_loader_versions(
             .await;
 
             if let Ok(versions) = prism_res {
-                return Ok(versions);
+                if !versions.is_empty() {
+                    return Ok(versions);
+                }
             }
 
             // Fallback: NeoForged Maven metadata XML
@@ -161,15 +225,16 @@ pub async fn fetch_loader_versions(
             } else {
                 "https://maven.neoforged.net/releases/net/neoforged/neoforge/maven-metadata.xml"
             };
-            let xml = client
+            let resp = client
                 .get(meta_url)
                 .timeout(std::time::Duration::from_secs(12))
                 .send()
                 .await
-                .map_err(|e| format!("NeoForge metadata error: {e}"))?
-                .text()
-                .await
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| format!("NeoForge metadata error: {e}"))?;
+            if !resp.status().is_success() {
+                return Err(format!("NeoForge metadata HTTP {}", resp.status()));
+            }
+            let xml = resp.text().await.map_err(|e| e.to_string())?;
 
             // Old MC 1.x scheme: 1.21.4 -> "21.4.", 1.21 -> "21.0.", 1.20.1 -> "1.20.1-"
             // New MC YY.drop scheme (26.x+): 26.3 -> "26.3.0.", 26.1.2 -> "26.1.2."
@@ -192,12 +257,16 @@ pub async fn fetch_loader_versions(
                 String::new()
             };
 
+            if prefix.is_empty() {
+                return Ok(Vec::new());
+            }
+
             let mut versions = Vec::new();
             for line in xml.lines() {
                 let t = line.trim();
                 if let Some(rest) = t.strip_prefix("<version>") {
                     if let Some(ver) = rest.strip_suffix("</version>") {
-                        if prefix.is_empty() || ver.starts_with(&prefix) {
+                        if ver.starts_with(&prefix) {
                             let clean = if is_legacy_1201 {
                                 ver.strip_prefix("1.20.1-").unwrap_or(ver)
                             } else {
@@ -273,7 +342,33 @@ pub(crate) async fn download_file(
         return Err(format!("HTTP {} downloading {url}", resp.status()));
     }
     let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
-    fs::write(dest, &bytes).map_err(|e| e.to_string())?;
+    if let Some(exp) = expected_sha1 {
+        let got = hex::encode(Sha1::digest(&bytes));
+        if !got.eq_ignore_ascii_case(exp) {
+            return Err(format!(
+                "SHA-1 checksum mismatch for {url} (expected {exp}, got {got})"
+            ));
+        }
+    }
+    let tmp_name = format!(
+        ".{}.{}.part",
+        dest.file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "dl".to_string()),
+        uuid::Uuid::new_v4()
+    );
+    let tmp = dest.with_file_name(tmp_name);
+    fs::write(&tmp, &bytes).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        e.to_string()
+    })?;
+    if let Err(e) = fs::rename(&tmp, dest) {
+        let _ = fs::remove_file(dest);
+        if fs::rename(&tmp, dest).is_err() {
+            let _ = fs::remove_file(&tmp);
+            return Err(e.to_string());
+        }
+    }
     Ok(())
 }
 
@@ -365,15 +460,25 @@ fn extract_legacy_extra_game_args(mc_args: &str, out: &mut Vec<String>) {
 }
 
 fn maven_coords_to_path(coords: &str) -> Option<String> {
-    let parts: Vec<&str> = coords.split(':').collect();
+    let (base, ext) = match coords.rsplit_once('@') {
+        Some((left, e)) if !e.is_empty() && !e.contains(':') => (left, e),
+        _ => (coords, "jar"),
+    };
+    let parts: Vec<&str> = base.split(':').collect();
     if parts.len() < 3 {
         return None;
     }
     let group = parts[0].replace('.', "/");
     let artifact = parts[1];
     let version = parts[2];
-    let classifier = parts.get(3).map(|c| format!("-{c}")).unwrap_or_default();
-    Some(format!("{group}/{artifact}/{version}/{artifact}-{version}{classifier}.jar"))
+    let classifier = parts
+        .get(3)
+        .filter(|c| !c.is_empty())
+        .map(|c| format!("-{c}"))
+        .unwrap_or_default();
+    Some(format!(
+        "{group}/{artifact}/{version}/{artifact}-{version}{classifier}.{ext}"
+    ))
 }
 
 pub(crate) fn emit_progress(app: &AppHandle, iid: &str, stage: &str, current: u64, total: u64, msg: &str) {
@@ -413,7 +518,20 @@ pub(crate) fn emit_log(app: &AppHandle, iid: &str, level: &str, text: String) {
 }
 
 pub fn supports_quick_play(mc_version: &str) -> bool {
-    let parts: Vec<u32> = mc_version
+    let trimmed = mc_version.trim();
+    // Snapshots 23w14a+
+    if let Some((yr, rest)) = trimmed.split_once('w') {
+        if let Ok(y) = yr.parse::<u32>() {
+            let wk: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(w) = wk.parse::<u32>() {
+                return y > 23 || (y == 23 && w >= 14);
+            }
+        }
+    }
+    if !trimmed.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    let parts: Vec<u32> = trimmed
         .split('.')
         .filter_map(|p| {
             let digits: String = p.chars().take_while(|c| c.is_ascii_digit()).collect();
@@ -428,12 +546,6 @@ pub fn supports_quick_play(mc_version: &str) -> bool {
             return parts.get(1).copied().unwrap_or(0) >= 20;
         }
     }
-    // Snapshots 23w14a+
-    if let Some((yr, _)) = mc_version.split_once('w') {
-        if let Ok(y) = yr.parse::<u32>() {
-            return y >= 23;
-        }
-    }
     false
 }
 
@@ -443,12 +555,7 @@ pub async fn launch_instance(
     instance_id: String,
     quick_play_world: Option<String>,
 ) -> Result<(), String> {
-    {
-        let map = running.lock().map_err(|_| "State lock poisoned")?;
-        if map.contains_key(&instance_id) {
-            return Err("Instance is already running".into());
-        }
-    }
+    let mut launch_guard = LaunchSlotGuard::acquire(running.clone(), app.clone(), instance_id.clone())?;
 
     let instances = storage::load_instances();
     let mut inst = instances
@@ -457,7 +564,11 @@ pub async fn launch_instance(
         .ok_or_else(|| "Instance not found".to_string())?;
 
     if inst.edition == crate::horizon::RUST_EDITION {
-        return crate::horizon::launch(app, running, inst, quick_play_world).await;
+        let res = crate::horizon::launch(app, running, inst, quick_play_world).await;
+        if res.is_ok() {
+            launch_guard.disarm();
+        }
+        return res;
     }
 
     let accounts = storage::load_accounts();
@@ -474,6 +585,7 @@ pub async fn launch_instance(
         raw_account
     };
 
+    launch_guard.mark_launching();
     emit_status(&app, &instance_id, "launching", None);
     emit_log(
         &app,
@@ -485,24 +597,31 @@ pub async fn launch_instance(
     let root = storage::data_root();
     let client = http_client()?;
 
-    // 1. Resolve Java
-    emit_progress(&app, &instance_id, "java", 0, 1, "Java");
-    let java_exe = java::resolve_java_for_instance(
-        &app,
-        &inst.mc_version,
-        inst.java_major,
-        inst.java_path.as_deref(),
-        &instance_id,
-    )
-    .await?;
-    emit_log(&app, &instance_id, "info", format!("[Mono] Using Java: {java_exe}"));
-
-    // 2. Fetch Vanilla Version JSON
+    // 1. Fetch Vanilla Version JSON (before Java resolution so we can read Mojang's javaVersion)
     emit_progress(&app, &instance_id, "meta", 0, 1, &inst.mc_version);
     let version_meta_path = root.join("meta").join(format!("{}.json", inst.mc_version));
     let version_json: Value = if version_meta_path.exists() {
         let raw = fs::read_to_string(&version_meta_path).map_err(|e| e.to_string())?;
-        serde_json::from_str(&raw).map_err(|e| e.to_string())?
+        match serde_json::from_str::<Value>(&raw) {
+            Ok(v) => v,
+            Err(_) => {
+                let _ = fs::remove_file(&version_meta_path);
+                let manifest = get_version_manifest().await?;
+                let entry = manifest
+                    .versions
+                    .into_iter()
+                    .find(|v| v.id == inst.mc_version)
+                    .ok_or_else(|| format!("Minecraft version {} not found in Mojang manifest", inst.mc_version))?;
+                let resp = client.get(&entry.url).send().await.map_err(|e| e.to_string())?;
+                if !resp.status().is_success() {
+                    return Err(format!("HTTP {} fetching version metadata", resp.status()));
+                }
+                let fresh = resp.text().await.map_err(|e| e.to_string())?;
+                let parsed: Value = serde_json::from_str(&fresh).map_err(|e| e.to_string())?;
+                fs::write(&version_meta_path, &fresh).map_err(|e| e.to_string())?;
+                parsed
+            }
+        }
     } else {
         let manifest = get_version_manifest().await?;
         let entry = manifest
@@ -510,17 +629,35 @@ pub async fn launch_instance(
             .into_iter()
             .find(|v| v.id == inst.mc_version)
             .ok_or_else(|| format!("Minecraft version {} not found in Mojang manifest", inst.mc_version))?;
-        let raw = client
+        let resp = client
             .get(&entry.url)
             .send()
             .await
-            .map_err(|e| e.to_string())?
-            .text()
-            .await
             .map_err(|e| e.to_string())?;
+        if !resp.status().is_success() {
+            return Err(format!("HTTP {} fetching version metadata", resp.status()));
+        }
+        let raw = resp.text().await.map_err(|e| e.to_string())?;
+        let parsed: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
         fs::write(&version_meta_path, &raw).map_err(|e| e.to_string())?;
-        serde_json::from_str(&raw).map_err(|e| e.to_string())?
+        parsed
     };
+
+    // 2. Resolve Java (preferring Mojang's authoritative javaVersion.majorVersion when present)
+    let manifest_java_major = version_json
+        .pointer("/javaVersion/majorVersion")
+        .and_then(|v| v.as_u64())
+        .map(|v| v as u32);
+    emit_progress(&app, &instance_id, "java", 0, 1, "Java");
+    let java_exe = java::resolve_java_for_instance(
+        &app,
+        &inst.mc_version,
+        inst.java_major.or(manifest_java_major),
+        inst.java_path.as_deref(),
+        &instance_id,
+    )
+    .await?;
+    emit_log(&app, &instance_id, "info", format!("[Mono] Using Java: {java_exe}"));
 
     // 3. Download Client JAR
     let client_jar_path = root
@@ -702,11 +839,12 @@ pub async fn launch_instance(
                     let art_path = artifact.and_then(|a| a.get("path")).and_then(|v| v.as_str());
                     if let (Some(url), Some(rel)) = (art_url, art_path) {
                         if !url.is_empty() {
+                            let safe_rel = storage::safe_rel_path(rel)?;
                             let sha1 = artifact
                                 .and_then(|a| a.get("sha1"))
                                 .and_then(|v| v.as_str())
                                 .map(String::from);
-                            let dest = lib_root.join(rel);
+                            let dest = lib_root.join(safe_rel);
                             classpath_entries.push(dest.clone());
                             downloads_queue.push((url.to_string(), dest, sha1, false));
                             continue;
@@ -714,32 +852,52 @@ pub async fn launch_instance(
                     }
                     if let Some(name) = lib.get("name").and_then(|n| n.as_str()) {
                         if let Some(rel) = maven_coords_to_path(name) {
+                            let safe_rel = storage::safe_rel_path(&rel)?;
                             let base = lib
                                 .get("url")
                                 .and_then(|u| u.as_str())
                                 .unwrap_or("https://repo1.maven.org/maven2/");
                             let url = format!("{}/{rel}", base.trim_end_matches('/'));
-                            let dest = lib_root.join(&rel);
+                            let dest = lib_root.join(safe_rel);
                             classpath_entries.push(dest.clone());
                             downloads_queue.push((url, dest, None, false));
                         }
                     }
                 }
             }
+            let mut skip_next_jvm = false;
             collect_json_args(cjson.pointer("/arguments/jvm").and_then(|a| a.as_array()), |s| {
+                if skip_next_jvm {
+                    skip_next_jvm = false;
+                    return;
+                }
+                if s == "-cp" || s == "-classpath" {
+                    skip_next_jvm = true;
+                    return;
+                }
+                if s == "${classpath}" || s.starts_with("-Djava.library.path=") {
+                    return;
+                }
                 extra_jvm_args.push(
                     s.replace("${library_directory}", &lib_root.to_string_lossy())
-                        .replace("${classpath_separator}", ";"),
+                        .replace("${classpath_separator}", ";")
+                        .replace("${natives_directory}", &natives_dir.to_string_lossy())
+                        .replace("${version_name}", &inst.mc_version),
                 );
             });
+            let mut custom_game_tokens: Vec<String> = Vec::new();
             collect_json_args(cjson.pointer("/arguments/game").and_then(|a| a.as_array()), |s| {
-                extra_game_args.push(s.to_string());
+                custom_game_tokens.push(s.to_string());
             });
+            if !custom_game_tokens.is_empty() {
+                extract_legacy_extra_game_args(&custom_game_tokens.join(" "), &mut extra_game_args);
+            }
             if let Some(mc_args) = cjson.get("minecraftArguments").and_then(|v| v.as_str()) {
                 extract_legacy_extra_game_args(mc_args, &mut extra_game_args);
             }
         }
-        LoaderType::Forge | LoaderType::Neoforge => {            let is_neo = inst.loader == LoaderType::Neoforge;
+        LoaderType::Forge | LoaderType::Neoforge => {
+            let is_neo = inst.loader == LoaderType::Neoforge;
             let loader_ver = match &inst.loader_version {
                 Some(v) if !v.is_empty() => v.clone(),
                 _ => {
@@ -767,44 +925,80 @@ pub async fn launch_instance(
                 )
             };
 
-            let loader_tag = if is_neo {
-                format!("neoforge-{loader_ver}")
+            let candidate_tags: Vec<String> = if is_neo && inst.mc_version == "1.20.1" {
+                vec![
+                    format!("1.20.1-forge-{loader_ver}"),
+                    format!("neoforge-{loader_ver}"),
+                ]
+            } else if is_neo {
+                vec![format!("neoforge-{loader_ver}")]
             } else {
-                format!("{}-forge-{loader_ver}", inst.mc_version)
+                vec![
+                    format!("{}-forge-{loader_ver}", inst.mc_version),
+                    format!("{}-forge{}-{loader_ver}", inst.mc_version, inst.mc_version),
+                ]
             };
-            let loader_profile_path = root.join("versions").join(&loader_tag).join(format!("{loader_tag}.json"));
 
-            if !loader_profile_path.exists() {
+            let find_profile = |tags: &[String]| -> Option<(String, PathBuf)> {
+                for tag in tags {
+                    let p = root.join("versions").join(tag).join(format!("{tag}.json"));
+                    if p.exists() {
+                        return Some((tag.clone(), p));
+                    }
+                }
+                None
+            };
+
+            let mut resolved_profile = find_profile(&candidate_tags);
+            if resolved_profile.is_none() {
+                let primary_tag = candidate_tags[0].clone();
                 emit_log(
                     &app,
                     &instance_id,
                     "info",
-                    format!("[Mono] Installing {loader_tag} via headless installer..."),
+                    format!("[Mono] Installing {primary_tag} via headless installer..."),
                 );
-                let installer_jar = root.join("meta").join(format!("{loader_tag}-installer.jar"));
+                let installer_jar = root.join("meta").join(format!("{primary_tag}-installer.jar"));
                 download_file(&client, &installer_url, &installer_jar, None).await?;
 
-                // Ensure launcher_profiles.json exists in data root for Forge/NeoForge installer
                 let lp = root.join("launcher_profiles.json");
                 if !lp.exists() {
                     let _ = fs::write(&lp, r#"{"profiles":{}}"#);
                 }
 
-                let mut cmd = Command::new(&java_exe);
-                cmd.args(["-jar", &installer_jar.to_string_lossy(), "--installClient", &root.to_string_lossy()]);
-                #[cfg(windows)]
-                {
-                    use std::os::windows::process::CommandExt;
-                    cmd.creation_flags(0x08000000);
-                }
-                let out = cmd.output().map_err(|e| format!("Loader installer failed: {e}"))?;
+                let java_c = java_exe.clone();
+                let jar_c = installer_jar.clone();
+                let root_c = root.clone();
+                let out = tauri::async_runtime::spawn_blocking(move || {
+                    let mut cmd = Command::new(&java_c);
+                    cmd.args(["-jar", &jar_c.to_string_lossy(), "--installClient", &root_c.to_string_lossy()]);
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::process::CommandExt;
+                        cmd.creation_flags(0x08000000);
+                    }
+                    cmd.output()
+                })
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| format!("Loader installer failed: {e}"))?;
                 if !out.status.success() {
-                    let err = String::from_utf8_lossy(&out.stderr);
-                    return Err(format!("Modloader installation failed: {err}"));
+                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    let detail = if !stderr.is_empty() { stderr } else { stdout };
+                    return Err(format!("Modloader installation failed: {detail}"));
                 }
+                resolved_profile = find_profile(&candidate_tags);
             }
 
-            if loader_profile_path.exists() {
+            let Some((loader_tag, loader_profile_path)) = resolved_profile else {
+                return Err(format!(
+                    "Modloader profile JSON not found after installing {}",
+                    candidate_tags[0]
+                ));
+            };
+
+            {
                 let raw = fs::read_to_string(&loader_profile_path).map_err(|e| e.to_string())?;
                 let ljson: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
                 if let Some(mc) = ljson.get("mainClass").and_then(|v| v.as_str()) {
@@ -832,7 +1026,6 @@ pub async fn launch_instance(
                         .replace("${library_directory}", &lib_root.to_string_lossy())
                         .replace("${classpath_separator}", ";")
                         .replace("${version_name}", &loader_tag);
-                    // Vanilla client JAR is stored as `<mc_version>.jar`, not `<loader_tag>.jar`.
                     if resolved.starts_with("-DignoreList=") {
                         let mc_jar = format!("{}.jar", inst.mc_version);
                         if !resolved.split(',').any(|p| p == mc_jar) {
@@ -852,20 +1045,29 @@ pub async fn launch_instance(
         }
     }
 
-    // Download libraries in parallel (respecting max_concurrent_downloads)
-    let settings = storage::load_settings();
-    let max_dl = settings.max_concurrent_downloads.clamp(2, 32) as usize;
-    let total_libs = downloads_queue.len() as u64;
-    emit_progress(&app, &instance_id, "libraries", 0, total_libs, "Libraries");
-    let sem = Arc::new(Semaphore::new(max_dl));
-    let completed = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let mut handles = Vec::new();
+    // Deduplicate downloads by destination path to avoid parallel write collisions on Windows
+    let mut seen_dests = std::collections::HashSet::new();
+    let mut unique_downloads = Vec::with_capacity(downloads_queue.len());
     let mut native_jars = Vec::new();
-
     for (url, dest, sha1, is_native) in downloads_queue {
         if is_native {
             native_jars.push(dest.clone());
         }
+        if seen_dests.insert(dest.clone()) {
+            unique_downloads.push((url, dest, sha1));
+        }
+    }
+
+    // Download libraries in parallel (respecting max_concurrent_downloads)
+    let settings = storage::load_settings();
+    let max_dl = settings.max_concurrent_downloads.clamp(2, 32) as usize;
+    let total_libs = unique_downloads.len() as u64;
+    emit_progress(&app, &instance_id, "libraries", 0, total_libs, "Libraries");
+    let sem = Arc::new(Semaphore::new(max_dl));
+    let completed = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let mut handles = Vec::new();
+
+    for (url, dest, sha1) in unique_downloads {
         let permit_sem = sem.clone();
         let c = client.clone();
         let app_c = app.clone();
@@ -881,19 +1083,43 @@ pub async fn launch_instance(
             Ok::<(), String>(())
         }));
     }
+    let mut first_lib_err: Option<String> = None;
     for h in handles {
-        h.await.map_err(|e| e.to_string())??;
+        match h.await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                if first_lib_err.is_none() {
+                    first_lib_err = Some(e);
+                }
+            }
+            Err(e) => {
+                if first_lib_err.is_none() {
+                    first_lib_err = Some(e.to_string());
+                }
+            }
+        }
+    }
+    if let Some(e) = first_lib_err {
+        return Err(e);
     }
 
-    // Extract native DLLs
+    // Extract native DLLs safely using enclosed_name() (prevents Zip-Slip via backslashes/..)
     for njar in native_jars {
         if let Ok(file) = fs::File::open(&njar) {
             if let Ok(mut archive) = zip::ZipArchive::new(file) {
                 for i in 0..archive.len() {
                     if let Ok(mut entry) = archive.by_index(i) {
-                        let name = entry.name().to_string();
-                        if name.ends_with(".dll") && !name.contains('/') {
-                            let out = natives_dir.join(&name);
+                        let Some(rel) = entry.enclosed_name() else {
+                            continue;
+                        };
+                        if rel.components().count() != 1 {
+                            continue;
+                        }
+                        let Some(fname) = rel.file_name().and_then(|s| s.to_str()) else {
+                            continue;
+                        };
+                        if fname.ends_with(".dll") && storage::safe_single_component(fname).is_ok() {
+                            let out = natives_dir.join(fname);
                             if let Ok(mut f) = fs::File::create(&out) {
                                 let _ = std::io::copy(&mut entry, &mut f);
                             }
@@ -915,16 +1141,18 @@ pub async fn launch_instance(
         .unwrap_or("legacy")
         .to_string();
     if let Some(asset_index_url) = version_json.pointer("/assetIndex/url").and_then(|v| v.as_str()) {
+        let asset_index_sha1 = version_json.pointer("/assetIndex/sha1").and_then(|v| v.as_str());
         let idx_path = assets_dir.join("indexes").join(format!("{asset_index_id}.json"));
-        download_file(&client, asset_index_url, &idx_path, None).await?;
+        download_file(&client, asset_index_url, &idx_path, asset_index_sha1).await?;
 
         let raw_idx = fs::read_to_string(&idx_path).map_err(|e| e.to_string())?;
         let idx_val: Value = serde_json::from_str(&raw_idx).map_err(|e| e.to_string())?;
         if let Some(objects) = idx_val.get("objects").and_then(|o| o.as_object()) {
             let mut missing_assets = Vec::new();
+            let mut seen_hashes = std::collections::HashSet::new();
             for (_name, obj) in objects {
                 if let Some(hash) = obj.get("hash").and_then(|h| h.as_str()) {
-                    if hash.len() >= 2 {
+                    if hash.len() >= 2 && hash.is_ascii() && seen_hashes.insert(hash.to_string()) {
                         let prefix = &hash[0..2];
                         let dest = assets_dir.join("objects").join(prefix).join(hash);
                         if !dest.exists() {
@@ -939,6 +1167,7 @@ pub async fn launch_instance(
                 emit_progress(&app, &instance_id, "assets", 0, total_assets, "Assets");
                 let a_sem = Arc::new(Semaphore::new(16));
                 let a_done = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                let a_failed = Arc::new(std::sync::atomic::AtomicU64::new(0));
                 let mut a_handles = Vec::new();
                 for (url, dest, hash) in missing_assets {
                     let ps = a_sem.clone();
@@ -946,9 +1175,12 @@ pub async fn launch_instance(
                     let app_c = app.clone();
                     let iid_c = instance_id.clone();
                     let d_c = a_done.clone();
+                    let f_c = a_failed.clone();
                     a_handles.push(tokio::spawn(async move {
                         let _p = ps.acquire().await.map_err(|e| e.to_string())?;
-                        let _ = download_file(&c, &url, &dest, Some(&hash)).await;
+                        if download_file(&c, &url, &dest, Some(&hash)).await.is_err() {
+                            f_c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
                         let n = d_c.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                         if n % 25 == 0 || n == total_assets {
                             emit_progress(&app_c, &iid_c, "assets", n, total_assets, "Assets");
@@ -958,6 +1190,15 @@ pub async fn launch_instance(
                 }
                 for h in a_handles {
                     let _ = h.await;
+                }
+                let failed_count = a_failed.load(std::sync::atomic::Ordering::Relaxed);
+                if failed_count > 0 {
+                    emit_log(
+                        &app,
+                        &instance_id,
+                        "warn",
+                        format!("[Mono] Warning: {failed_count} asset files failed to download."),
+                    );
                 }
             }
             let is_virtual = idx_val.get("virtual").and_then(|v| v.as_bool()) == Some(true);
@@ -1000,12 +1241,14 @@ pub async fn launch_instance(
     }
     let classpath = unique_cp.join(";");
 
+    let xmx_mb = inst.ram_mb.max(128);
+    let xms_mb = (xmx_mb / 2).max(512).min(xmx_mb);
     let mut jvm_args: Vec<String> = vec![
-        format!("-Xmx{}M", inst.ram_mb),
-        format!("-Xms{}M", (inst.ram_mb / 2).max(512)),
+        format!("-Xmx{xmx_mb}M"),
+        format!("-Xms{xms_mb}M"),
         format!("-Djava.library.path={}", natives_dir.to_string_lossy()),
         "-Dminecraft.launcher.brand=Mono".to_string(),
-        "-Dminecraft.launcher.version=0.1.0".to_string(),
+        format!("-Dminecraft.launcher.version={}", env!("CARGO_PKG_VERSION")),
     ];
 
     if account.account_type == AccountType::Elyby {
@@ -1067,6 +1310,10 @@ pub async fn launch_instance(
     }
     jvm_args.extend(extra_game_args);
 
+    if launch_guard.is_stopping() {
+        return Err("Launch cancelled by user".into());
+    }
+
     emit_progress(&app, &instance_id, "done", 1, 1, "Launching");
     emit_log(&app, &instance_id, "info", "[Mono] Starting Minecraft process...".to_string());
 
@@ -1088,11 +1335,17 @@ pub async fn launch_instance(
 
     {
         let mut map = running.lock().map_err(|_| "Lock error")?;
-        map.insert(instance_id.clone(), pid);
+        map.insert(instance_id.clone(), RunningEntry { pid, stopping: false });
     }
+    launch_guard.disarm();
 
-    inst.last_played = Some(Utc::now().to_rfc3339());
-    let _ = storage::save_instance(&inst);
+    if let Some(mut fresh) = storage::load_instances().into_iter().find(|i| i.id == instance_id) {
+        fresh.last_played = Some(Utc::now().to_rfc3339());
+        let _ = storage::save_instance(&fresh);
+    } else {
+        inst.last_played = Some(Utc::now().to_rfc3339());
+        let _ = storage::save_instance(&inst);
+    }
     emit_status(&app, &instance_id, "running", None);
 
     let stdout = child.stdout.take();
@@ -1102,8 +1355,16 @@ pub async fn launch_instance(
 
     if let Some(out) = stdout {
         std::thread::spawn(move || {
-            let reader = BufReader::new(out);
-            for line in reader.lines().map_while(Result::ok) {
+            let mut reader = BufReader::new(out);
+            let mut buf = Vec::new();
+            while let Ok(n) = reader.read_until(b'\n', &mut buf) {
+                if n == 0 {
+                    break;
+                }
+                let line = String::from_utf8_lossy(&buf)
+                    .trim_end_matches(&['\r', '\n'][..])
+                    .to_string();
+                buf.clear();
                 let lvl = if line.contains("/ERROR]") || line.contains("Exception") || line.contains("FATAL") {
                     "error"
                 } else if line.contains("/WARN]") {
@@ -1120,8 +1381,16 @@ pub async fn launch_instance(
     let iid_err = instance_id.clone();
     if let Some(err) = stderr {
         std::thread::spawn(move || {
-            let reader = BufReader::new(err);
-            for line in reader.lines().map_while(Result::ok) {
+            let mut reader = BufReader::new(err);
+            let mut buf = Vec::new();
+            while let Ok(n) = reader.read_until(b'\n', &mut buf) {
+                if n == 0 {
+                    break;
+                }
+                let line = String::from_utf8_lossy(&buf)
+                    .trim_end_matches(&['\r', '\n'][..])
+                    .to_string();
+                buf.clear();
                 emit_log(&app_err, &iid_err, "error", line);
             }
         });
@@ -1133,9 +1402,11 @@ pub async fn launch_instance(
     let iid_exit = instance_id.clone();
     std::thread::spawn(move || {
         let status = child.wait();
-        if let Ok(mut map) = running_c.lock() {
-            map.remove(&iid_exit);
-        }
+        let was_stopped = running_c
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(&iid_exit))
+            .is_some_and(|e| e.stopping);
         let elapsed = started.elapsed().as_secs();
         let all = storage::load_instances();
         if let Some(mut updated) = all.into_iter().find(|i| i.id == iid_exit) {
@@ -1145,18 +1416,23 @@ pub async fn launch_instance(
         match status {
             Ok(s) => {
                 let code = s.code().unwrap_or(0);
-                let st = if code == 0 { "idle" } else { "crashed" };
+                let clean_exit = code == 0 || was_stopped;
+                let st = if clean_exit { "idle" } else { "crashed" };
                 emit_log(
                     &app_exit,
                     &iid_exit,
-                    if code == 0 { "info" } else { "error" },
-                    format!("[Mono] Process exited with code {code}"),
+                    if clean_exit { "info" } else { "error" },
+                    if was_stopped {
+                        "[Mono] Process stopped by user".to_string()
+                    } else {
+                        format!("[Mono] Process exited with code {code}")
+                    },
                 );
                 emit_status(&app_exit, &iid_exit, st, Some(code));
             }
             Err(e) => {
                 emit_log(&app_exit, &iid_exit, "error", format!("[Mono] Process wait error: {e}"));
-                emit_status(&app_exit, &iid_exit, "crashed", Some(-1));
+                emit_status(&app_exit, &iid_exit, if was_stopped { "idle" } else { "crashed" }, Some(-1));
             }
         }
         // Restore launcher window if it was hidden on launch
@@ -1174,20 +1450,78 @@ pub async fn launch_instance(
 }
 
 pub fn stop_instance(running: &RunningMap, instance_id: &str) -> Result<(), String> {
-    let pid = {
-        let map = running.lock().map_err(|_| "Lock error")?;
-        map.get(instance_id).copied()
+    let entry = {
+        let mut map = running.lock().map_err(|_| "Lock error")?;
+        if let Some(e) = map.get_mut(instance_id) {
+            e.stopping = true;
+            Some(*e)
+        } else {
+            None
+        }
     };
-    let Some(pid) = pid else {
+    let Some(entry) = entry else {
         return Err("Instance is not running".into());
     };
+    if entry.pid == 0 {
+        return Ok(());
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        let _ = Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
+        let out = Command::new("taskkill")
+            .args(["/PID", &entry.pid.to_string(), "/T", "/F"])
             .creation_flags(0x08000000)
+            .output()
+            .map_err(|e| format!("Failed stopping process: {e}"))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            if !err.is_empty() {
+                return Err(format!("Failed stopping process: {err}"));
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        let _ = Command::new("kill")
+            .args(["-TERM", &entry.pid.to_string()])
             .output();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maven_coords_handles_extension_and_classifier() {
+        assert_eq!(
+            maven_coords_to_path("org.ow2.asm:asm:9.7").as_deref(),
+            Some("org/ow2/asm/asm/9.7/asm-9.7.jar")
+        );
+        assert_eq!(
+            maven_coords_to_path("org.lwjgl:lwjgl:3.3.3:natives-windows").as_deref(),
+            Some("org/lwjgl/lwjgl/3.3.3/lwjgl-3.3.3-natives-windows.jar")
+        );
+        assert_eq!(
+            maven_coords_to_path("net.neoforged:srgutils:1.0.0@jar").as_deref(),
+            Some("net/neoforged/srgutils/1.0.0/srgutils-1.0.0.jar")
+        );
+        assert_eq!(
+            maven_coords_to_path("net.example:pack:2.0:extra@zip").as_deref(),
+            Some("net/example/pack/2.0/pack-2.0-extra.zip")
+        );
+    }
+
+    #[test]
+    fn supports_quick_play_handles_snapshots_and_classic() {
+        assert!(!supports_quick_play("1.19.4"));
+        assert!(!supports_quick_play("23w13a"));
+        assert!(!supports_quick_play("c0.30_01c"));
+        assert!(!supports_quick_play("b1.7.3"));
+        assert!(supports_quick_play("23w14a"));
+        assert!(supports_quick_play("1.20"));
+        assert!(supports_quick_play("1.21.4"));
+        assert!(supports_quick_play("26.3"));
+    }
 }

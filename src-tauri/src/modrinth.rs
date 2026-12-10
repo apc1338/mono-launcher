@@ -179,7 +179,14 @@ fn version_is_compatible(
         if let Some(l) = loader {
             let low = l.to_lowercase();
             if !low.is_empty() && low != "vanilla" {
-                if !v.loaders.iter().any(|vl| vl.eq_ignore_ascii_case(&low)) {
+                let matches_loader = if low == "quilt" {
+                    v.loaders
+                        .iter()
+                        .any(|vl| vl.eq_ignore_ascii_case("quilt") || vl.eq_ignore_ascii_case("fabric"))
+                } else {
+                    v.loaders.iter().any(|vl| vl.eq_ignore_ascii_case(&low))
+                };
+                if !matches_loader {
                     return false;
                 }
             }
@@ -196,14 +203,15 @@ pub async fn get_project_versions(
 ) -> Result<Vec<CatalogVersion>, String> {
     let client = modrinth_client()?;
     let url = format!("https://api.modrinth.com/v2/project/{project_id}/version");
-    let versions: Vec<RawVersion> = client
+    let resp = client
         .get(&url)
         .send()
         .await
-        .map_err(|e| format!("Modrinth versions error: {e}"))?
-        .json()
-        .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format!("Modrinth versions error: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("Modrinth API HTTP {}", resp.status()));
+    }
+    let versions: Vec<RawVersion> = resp.json().await.map_err(|e| e.to_string())?;
 
     let mut mapped: Vec<CatalogVersion> = versions
         .into_iter()
@@ -268,6 +276,30 @@ pub async fn install_project_version(
     loader: Option<&str>,
     install_deps: bool,
 ) -> Result<InstallResult, String> {
+    install_project_version_with_overwrite(
+        instance_id,
+        project_id,
+        version_id,
+        project_type,
+        mc_version,
+        loader,
+        install_deps,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn install_project_version_with_overwrite(
+    instance_id: &str,
+    project_id: &str,
+    version_id: Option<&str>,
+    project_type: &str,
+    mc_version: &str,
+    loader: Option<&str>,
+    install_deps: bool,
+    force_overwrite: bool,
+) -> Result<InstallResult, String> {
     let mut visited = HashSet::new();
     let mut installed_deps = Vec::new();
     let filename = install_recursive(
@@ -278,6 +310,7 @@ pub async fn install_project_version(
         mc_version,
         loader,
         install_deps,
+        force_overwrite,
         &mut visited,
         &mut installed_deps,
         true,
@@ -299,6 +332,7 @@ fn install_recursive<'a>(
     mc_version: &'a str,
     loader: Option<&'a str>,
     install_deps: bool,
+    force_overwrite: bool,
     visited: &'a mut HashSet<String>,
     installed_deps: &'a mut Vec<String>,
     is_root: bool,
@@ -342,6 +376,7 @@ fn install_recursive<'a>(
                 })?
         };
 
+        storage::safe_single_component(&chosen.filename)?;
         let sub = match effective_type.as_str() {
             "resourcepack" => "resourcepacks",
             "shader" => "shaderpacks",
@@ -351,17 +386,42 @@ fn install_recursive<'a>(
         fs::create_dir_all(&dest_dir).map_err(|e| e.to_string())?;
         let dest_path = dest_dir.join(&chosen.filename);
 
-        if !dest_path.exists() {
-            let bytes = client
+        if force_overwrite || !dest_path.exists() {
+            let resp = client
                 .get(&chosen.download_url)
                 .send()
                 .await
-                .map_err(|e| e.to_string())?
-                .bytes()
-                .await
                 .map_err(|e| e.to_string())?;
-            fs::write(&dest_path, &bytes).map_err(|e| e.to_string())?;
+            if !resp.status().is_success() {
+                return Err(format!(
+                    "Failed downloading {}: HTTP {}",
+                    chosen.filename,
+                    resp.status()
+                ));
+            }
+            let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+            let tmp = dest_dir.join(format!(".{}.{}.part", chosen.filename, Uuid::new_v4()));
+            fs::write(&tmp, &bytes).map_err(|e| {
+                let _ = fs::remove_file(&tmp);
+                e.to_string()
+            })?;
+            if let Err(e) = fs::rename(&tmp, &dest_path) {
+                let _ = fs::remove_file(&dest_path);
+                if fs::rename(&tmp, &dest_path).is_err() {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(e.to_string());
+                }
+            }
         }
+
+        // Remove any older file of the same project to prevent duplicate mod JARs
+        storage::remove_older_project_files(
+            instance_id,
+            sub,
+            "modrinth",
+            project_id,
+            &chosen.filename,
+        );
 
         let display_name = proj
             .as_ref()
@@ -404,6 +464,7 @@ fn install_recursive<'a>(
                         mc_version,
                         loader,
                         true,
+                        false,
                         visited,
                         installed_deps,
                         false,
@@ -469,24 +530,18 @@ pub async fn install_modpack(
 
     let version: RawVersion = if let Some(vid) = version_id {
         let url = format!("https://api.modrinth.com/v2/version/{vid}");
-        client
-            .get(&url)
-            .send()
-            .await
-            .map_err(|e| e.to_string())?
-            .json()
-            .await
-            .map_err(|e| e.to_string())?
+        let resp = client.get(&url).send().await.map_err(|e| e.to_string())?;
+        if !resp.status().is_success() {
+            return Err(format!("Modrinth version HTTP {}", resp.status()));
+        }
+        resp.json().await.map_err(|e| e.to_string())?
     } else {
         let url = format!("https://api.modrinth.com/v2/project/{project_id}/version");
-        let versions: Vec<RawVersion> = client
-            .get(&url)
-            .send()
-            .await
-            .map_err(|e| e.to_string())?
-            .json()
-            .await
-            .map_err(|e| e.to_string())?;
+        let resp = client.get(&url).send().await.map_err(|e| e.to_string())?;
+        if !resp.status().is_success() {
+            return Err(format!("Modrinth versions HTTP {}", resp.status()));
+        }
+        let versions: Vec<RawVersion> = resp.json().await.map_err(|e| e.to_string())?;
         versions
             .into_iter()
             .next()
@@ -607,7 +662,7 @@ async fn import_mrpack_archive(
     if !name.is_empty() {
         progress.set_title(name);
     }
-    let inst = packs::prepare_instance(
+    let prepared = packs::prepare_instance(
         target_instance_id,
         name,
         mc_version,
@@ -615,100 +670,113 @@ async fn import_mrpack_archive(
         loader_version,
         record_seed.as_ref().and_then(|r| r.icon_url.clone()),
     )?;
+    let inst = prepared.instance.clone();
     progress.set_instance(&inst.id);
     let game_dir = storage::instance_game_dir(&inst.id);
 
-    let client = modrinth_client()?;
-    let eligible: Vec<&MrpackFile> = index
-        .files
-        .iter()
-        .filter(|f| {
-            let clean = !f.path.contains("..") && !f.path.starts_with('/') && !f.path.starts_with('\\');
-            let supported = f
-                .env
-                .as_ref()
-                .and_then(|e| e.client.as_deref())
-                .map_or(true, |c| c != "unsupported");
-            clean && supported && !f.downloads.is_empty()
-        })
-        .collect();
+    let install_res = (async {
+        let client = modrinth_client()?;
+        let eligible: Vec<(&MrpackFile, std::path::PathBuf)> = index
+            .files
+            .iter()
+            .filter_map(|f| {
+                let supported = f
+                    .env
+                    .as_ref()
+                    .and_then(|e| e.client.as_deref())
+                    .map_or(true, |c| c != "unsupported");
+                if !supported || f.downloads.is_empty() {
+                    return None;
+                }
+                let safe_rel = storage::safe_rel_path(&f.path).ok()?;
+                Some((f, safe_rel))
+            })
+            .collect();
 
-    let total = eligible.len() as u64;
-    let done = Arc::new(AtomicU64::new(0));
-    let max_dl = storage::load_settings().max_concurrent_downloads.clamp(2, 32) as usize;
-    let sem = Arc::new(tokio::sync::Semaphore::new(max_dl));
-    progress.emit("files", 0, total, "");
+        let total = eligible.len() as u64;
+        let done = Arc::new(AtomicU64::new(0));
+        let max_dl = storage::load_settings().max_concurrent_downloads.clamp(2, 32) as usize;
+        let sem = Arc::new(tokio::sync::Semaphore::new(max_dl));
+        progress.emit("files", 0, total, "");
 
-    let mut handles = Vec::new();
-    for f in eligible {
-        let client = client.clone();
-        let sem = sem.clone();
-        let done = done.clone();
-        let progress = progress.clone();
-        let rel = f.path.replace('\\', "/");
-        let dest = game_dir.join(&rel);
-        let urls = f.downloads.clone();
-        let sha1 = f.hashes.get("sha1").cloned();
-        let size = f.file_size;
-        handles.push(tokio::spawn(async move {
-            let _permit = sem.acquire().await.map_err(|e| e.to_string())?;
-            let mut last_err = String::new();
-            let mut ok = false;
-            for u in &urls {
-                match packs::download_verified(&client, u, &dest, sha1.as_deref(), size).await {
-                    Ok(()) => {
-                        ok = true;
-                        break;
+        let mut handles = Vec::new();
+        for (f, safe_rel) in eligible {
+            let client = client.clone();
+            let sem = sem.clone();
+            let done = done.clone();
+            let progress = progress.clone();
+            let rel = safe_rel.to_string_lossy().replace('\\', "/");
+            let dest = game_dir.join(&safe_rel);
+            let urls = f.downloads.clone();
+            let sha1 = f.hashes.get("sha1").cloned();
+            let size = f.file_size;
+            handles.push(tokio::spawn(async move {
+                let _permit = sem.acquire().await.map_err(|e| e.to_string())?;
+                let mut last_err = String::new();
+                let mut ok = false;
+                for u in &urls {
+                    match packs::download_verified(&client, u, &dest, sha1.as_deref(), size).await {
+                        Ok(()) => {
+                            ok = true;
+                            break;
+                        }
+                        Err(e) => last_err = e,
                     }
-                    Err(e) => last_err = e,
                 }
-            }
-            if !ok {
-                return Err(last_err);
-            }
-            let n = done.fetch_add(1, Ordering::Relaxed) + 1;
-            let fname = Path::new(&rel)
-                .file_name()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_else(|| rel.clone());
-            progress.emit("files", n, total, &fname);
-            Ok::<_, String>(rel)
-        }));
-    }
-
-    let mut record_files = Vec::new();
-    let mut errors = Vec::new();
-    for h in handles {
-        match h.await.map_err(|e| e.to_string())? {
-            Ok(rel) => {
-                if packs::is_content_path(&rel) {
-                    record_files.push(rel);
+                if !ok {
+                    return Err(last_err);
                 }
-            }
-            Err(e) => errors.push(e),
+                let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+                let fname = Path::new(&rel)
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| rel.clone());
+                progress.emit("files", n, total, &fname);
+                Ok::<_, String>(rel)
+            }));
         }
-    }
-    if !errors.is_empty() {
-        return Err(format!(
-            "{} file(s) failed to download. First error: {}",
-            errors.len(),
-            errors[0]
-        ));
-    }
 
-    let prefixes = vec!["overrides".to_string(), "client-overrides".to_string()];
-    record_files.extend(packs::extract_overrides(path, &prefixes, &game_dir, &progress)?);
+        let mut record_files = Vec::new();
+        let mut errors = Vec::new();
+        for h in handles {
+            match h.await.map_err(|e| e.to_string())? {
+                Ok(rel) => {
+                    if packs::is_content_path(&rel) {
+                        record_files.push(rel);
+                    }
+                }
+                Err(e) => errors.push(e),
+            }
+        }
+        if !errors.is_empty() {
+            return Err(format!(
+                "{} file(s) failed to download. First error: {}",
+                errors.len(),
+                errors[0]
+            ));
+        }
 
-    if let Some(mut rec) = record_seed {
-        rec.files = record_files;
-        packs::save_record(&inst.id, &rec)?;
-    }
+        let prefixes = vec!["overrides".to_string(), "client-overrides".to_string()];
+        record_files.extend(packs::extract_overrides(path, &prefixes, &game_dir, &progress)?);
 
-    progress.emit("done", 1, 1, "");
-    Ok(packs::PackInstallResult {
-        instance: inst,
-        pending: Vec::new(),
+        packs::commit_instance_update(&prepared, &record_files)?;
+        if let Some(mut rec) = record_seed {
+            rec.files = record_files;
+            packs::save_record(&inst.id, &rec)?;
+        }
+
+        progress.emit("done", 1, 1, "");
+        Ok(packs::PackInstallResult {
+            instance: inst,
+            pending: Vec::new(),
+        })
     })
+    .await;
+
+    if install_res.is_err() {
+        packs::rollback_failed_install(&prepared);
+    }
+    install_res
 }
 
 #[derive(Deserialize)]
@@ -734,16 +802,23 @@ pub async fn export_instance_mrpack(instance_id: &str, dest_path: &str) -> Resul
 
     let mut deps = HashMap::new();
     deps.insert("minecraft".to_string(), inst.mc_version.clone());
-    if let Some(lv) = &inst.loader_version {
-        let key = match inst.loader {
-            LoaderType::Fabric => Some("fabric-loader"),
-            LoaderType::Forge => Some("forge"),
-            LoaderType::Neoforge => Some("neoforge"),
-            LoaderType::Quilt => Some("quilt-loader"),
-            LoaderType::Vanilla | LoaderType::Custom => None,
+    let loader_key = match inst.loader {
+        LoaderType::Fabric => Some("fabric-loader"),
+        LoaderType::Forge => Some("forge"),
+        LoaderType::Neoforge => Some("neoforge"),
+        LoaderType::Quilt => Some("quilt-loader"),
+        LoaderType::Vanilla | LoaderType::Custom => None,
+    };
+    if let Some(k) = loader_key {
+        let resolved_lv = match inst.loader_version.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(v) => Some(v.to_string()),
+            None => crate::minecraft::fetch_loader_versions(inst.loader.clone(), &inst.mc_version)
+                .await
+                .ok()
+                .and_then(|list| list.into_iter().next()),
         };
-        if let Some(k) = key {
-            deps.insert(k.to_string(), lv.clone());
+        if let Some(lv) = resolved_lv {
+            deps.insert(k.to_string(), lv);
         }
     }
 
